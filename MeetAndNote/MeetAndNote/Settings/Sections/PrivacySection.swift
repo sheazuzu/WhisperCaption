@@ -15,7 +15,7 @@ struct PrivacySection: View {
         SectionShell(descriptor: descriptor) {
             SettingsCard(
                 title: "Audio inputs",
-                footer: "Off = transcribe only system audio (the other side of the call). Frees the Apple Neural Engine from running two pipelines at once — noticeably faster on the `medium` Whisper model. Applies on next Start."
+                footer: "Each switch controls one capture pipeline. Turn one off to free the Apple Neural Engine from running two pipelines at once (noticeably faster on the `medium` Whisper model). At least one must stay on — the app refuses to Start when both are off. Applies on next Start."
             ) {
                 Toggle(isOn: $store.captureMicrophone) {
                     SettingsRowLabel(
@@ -24,6 +24,18 @@ struct PrivacySection: View {
                     )
                 }
                 .toggleStyle(.switch)
+                .disabled(!store.captureSystemAudio)
+                .help(store.captureSystemAudio ? "" : "At least one audio source must stay on.")
+
+                Toggle(isOn: $store.captureSystemAudio) {
+                    SettingsRowLabel(
+                        title: "Capture system audio",
+                        subtitle: "When off, the app only transcribes you (microphone only). No Screen Recording prompt."
+                    )
+                }
+                .toggleStyle(.switch)
+                .disabled(!store.captureMicrophone)
+                .help(store.captureMicrophone ? "" : "At least one audio source must stay on.")
             }
 
             SettingsCard(

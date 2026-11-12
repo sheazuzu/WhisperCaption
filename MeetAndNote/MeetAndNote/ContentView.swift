@@ -62,6 +62,7 @@ private struct BackgroundGradient: View {
 private struct TopBar: View {
     @Bindable var stream: CaptionStream
     @Environment(ChatHistoryStore.self) private var history
+    @Environment(\.openSettings) private var openSettings
 
     var body: some View {
         VStack(spacing: 0) {
@@ -77,6 +78,20 @@ private struct TopBar: View {
                 StatusPill(state: stream.state, elapsed: stream.elapsedSeconds)
 
                 ControlButton(stream: stream)
+
+                Button {
+                    NSApp.activate(ignoringOtherApps: true)
+                    openSettings()
+                } label: {
+                    Image(systemName: "gearshape.fill")
+                        .font(.system(size: 18, weight: .semibold))
+                        .frame(width: 28, height: 28)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.large)
+                .help("Settings… (⌘,)")
+                .accessibilityLabel("Settings")
+                .accessibilityIdentifier("mainHUD.settings")
             }
             .padding(.horizontal, 22)
             .padding(.vertical, 14)
@@ -91,45 +106,13 @@ private struct TopBar: View {
 /// App logo + wordmark.
 private struct BrandMark: View {
     var body: some View {
-        HStack(spacing: 10) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 9, style: .continuous)
-                    .fill(
-                        LinearGradient(
-                            colors: [
-                                Color.accentColor.opacity(0.95),
-                                Color.accentColor.opacity(0.65)
-                            ],
-                            startPoint: .topLeading,
-                            endPoint: .bottomTrailing
-                        )
-                    )
-
-                RoundedRectangle(cornerRadius: 9, style: .continuous)
-                    .strokeBorder(
-                        LinearGradient(
-                            colors: [Color.white.opacity(0.35), .clear],
-                            startPoint: .top,
-                            endPoint: .bottom
-                        ),
-                        lineWidth: 0.7
-                    )
-
-                Image(systemName: "waveform.badge.mic")
-                    .font(.system(size: 16, weight: .semibold))
-                    .foregroundStyle(.white)
-                    .shadow(color: .black.opacity(0.18), radius: 1, y: 0.5)
-            }
-            .frame(width: 32, height: 32)
-            .shadow(color: Color.accentColor.opacity(0.30), radius: 6, y: 3)
-
-            Text("MeetAndNote")
-                .font(.system(size: 19, weight: .semibold, design: .rounded))
-                .foregroundStyle(.primary)
-                .lineLimit(1)
-                .fixedSize(horizontal: true, vertical: false)
-        }
-        .fixedSize(horizontal: true, vertical: false)
+        Text("MeetAndNote")
+            .font(.system(size: 20, weight: .bold, design: .rounded))
+            .tracking(-0.5)
+            .foregroundStyle(.primary)
+            .lineLimit(1)
+            .fixedSize(horizontal: true, vertical: false)
+            .accessibilityLabel("MeetAndNote")
     }
 }
 
@@ -402,28 +385,60 @@ private struct UnifiedChat: View {
     @Environment(SettingsStore.self) private var settings
     @Environment(ChatHistoryStore.self) private var history
 
+    private var isLoading: Bool {
+        if case .loadingModel = stream.state { return true }
+        return false
+    }
+
     /// Captions sorted by `startedAt` for a stable cross-source timeline.
     private var orderedCaptions: [Caption] {
         stream.captions.sorted { $0.startedAt < $1.startedAt }
     }
 
     var body: some View {
-        Group {
-            switch stream.state {
-            case .error(let message):
-                ErrorView(message: message, onDismiss: { stream.dismissError() })
-            case .loadingModel(_, let message):
-                LoadingView(message: message)
-            default:
-                VStack(spacing: 12) {
-                    SourceHeaderRow(stream: stream, micEnabled: settings.captureMicrophone)
-                        .padding(.horizontal, 18)
-                        .padding(.top, 14)
-                    CaptionFeed(
-                        captions: orderedCaptions,
-                        imageStore: history.imageStore(forSessionID: stream.activeSession.id)
-                    )
+        VStack(spacing: 12) {
+            SourceHeaderRow(
+                stream: stream,
+                micEnabled: stream.state.isRunning ? stream.activeMicrophone : settings.captureMicrophone,
+                systemEnabled: stream.state.isRunning ? stream.activeSystemAudio : settings.captureSystemAudio
+            )
+            .disabled(stream.state.isBusy || stream.isCleaningUp)
+            .padding(.horizontal, 18)
+            .padding(.top, 14)
+
+            if stream.hasPendingSourceChanges {
+                HStack {
+                    Label("Audio source changes apply on next Start", systemImage: "clock")
+                        .font(.caption)
+                    Spacer()
+                    Button("Stop and Apply") {
+                        Task { await stream.applySourceChanges() }
+                    }
                 }
+                .padding(.horizontal, 18)
+            }
+
+            if case .error(let message) = stream.state {
+                ErrorView(message: message, stream: stream)
+                    .padding(.horizontal, 18)
+            }
+
+            if case .loadingModel(_, let message) = stream.state {
+                if orderedCaptions.isEmpty {
+                    LoadingView(message: message, isLocal: stream.activeEngine == .whisper)
+                } else {
+                    HStack {
+                        ProgressView().controlSize(.small)
+                        Text(message).font(.callout)
+                    }
+                }
+            }
+
+            if !orderedCaptions.isEmpty || !isLoading {
+                CaptionFeed(
+                    captions: orderedCaptions,
+                    imageStore: history.imageStore(forSessionID: stream.activeSession.id)
+                )
             }
         }
         .frame(maxHeight: .infinity)
@@ -431,52 +446,95 @@ private struct UnifiedChat: View {
 }
 
 /// Two-up header with system on the left, mic on the right. Both halves
-/// stay visible at all times; toggling capture-microphone in Settings
-/// dims the right half and disables its dropdown rather than removing it.
+/// stay visible at all times; toggling capture-microphone or
+/// capture-system-audio dims the matching half, disables its dropdown,
+/// and flips the inline switch so the user can toggle either source
+/// without leaving the HUD. Changes take effect on the next Start.
 private struct SourceHeaderRow: View {
     let stream: CaptionStream
     let micEnabled: Bool
+    let systemEnabled: Bool
     @Environment(SettingsStore.self) private var settings
 
     var body: some View {
+        @Bindable var settings = settings
         let systemTint = settings.systemBubbleColor.color
         let micTint    = settings.micBubbleColor.color
         HStack(spacing: 12) {
             SourceHeaderCard(
                 title: "System audio",
-                subtitle: "What macOS is playing",
+                subtitle: stream.state.isRunning ? (systemEnabled ? "Capturing now" : "Not capturing") : "What macOS is playing",
                 symbol: "speaker.wave.3.fill",
                 tint: systemTint,
-                level: stream.systemLevel,
-                enabled: true,
+                level: systemEnabled ? stream.systemLevel : 0,
+                enabled: systemEnabled,
                 control: AnyView(
-                    SourceMenu(
-                        direction: .output,
-                        selectedUID: Binding(
-                            get: { stream.routing.preferredOutputUID },
-                            set: { stream.routing.preferredOutputUID = $0 }
-                        ),
-                        tint: systemTint
-                    )
+                    HStack(spacing: 8) {
+                        Toggle("Capture system audio", isOn: Binding(
+                            get: { systemEnabled },
+                            set: { settings.captureSystemAudio = $0 }
+                        ))
+                            .labelsHidden()
+                            .toggleStyle(.switch)
+                            .controlSize(.mini)
+                            .tint(systemTint)
+                            .disabled(stream.state.isRunning || !settings.captureMicrophone)
+                            .help("Shows the current source. While running, use Next Start to change sources.")
+                        if stream.state.isRunning {
+                            Menu("Next Start") {
+                                Toggle("Capture system audio", isOn: $settings.captureSystemAudio)
+                                    .disabled(!settings.captureMicrophone)
+                            }
+                            .fixedSize()
+                        }
+                        SourceMenu(
+                            direction: .output,
+                            selectedUID: Binding(
+                                get: { stream.routing.preferredOutputUID },
+                                set: { stream.routing.preferredOutputUID = $0 }
+                            ),
+                            tint: systemTint
+                        )
+                        .disabled(!systemEnabled)
+                    }
                 )
             )
             SourceHeaderCard(
                 title: "Microphone",
-                subtitle: "Me speaking",
+                subtitle: stream.state.isRunning ? (micEnabled ? "Capturing now" : "Not capturing") : "Me speaking",
                 symbol: "mic.fill",
                 tint: micTint,
                 level: micEnabled ? stream.micLevel : 0,
                 enabled: micEnabled,
                 control: AnyView(
-                    SourceMenu(
-                        direction: .input,
-                        selectedUID: Binding(
-                            get: { stream.routing.preferredMicUID },
-                            set: { stream.routing.preferredMicUID = $0 }
-                        ),
-                        tint: micTint
-                    )
-                    .disabled(!micEnabled)
+                    HStack(spacing: 8) {
+                        Toggle("Capture microphone", isOn: Binding(
+                            get: { micEnabled },
+                            set: { settings.captureMicrophone = $0 }
+                        ))
+                            .labelsHidden()
+                            .toggleStyle(.switch)
+                            .controlSize(.mini)
+                            .tint(micTint)
+                            .disabled(stream.state.isRunning || !settings.captureSystemAudio)
+                            .help("Shows the current source. While running, use Next Start to change sources.")
+                        if stream.state.isRunning {
+                            Menu("Next Start") {
+                                Toggle("Capture microphone", isOn: $settings.captureMicrophone)
+                                    .disabled(!settings.captureSystemAudio)
+                            }
+                            .fixedSize()
+                        }
+                        SourceMenu(
+                            direction: .input,
+                            selectedUID: Binding(
+                                get: { stream.routing.preferredMicUID },
+                                set: { stream.routing.preferredMicUID = $0 }
+                            ),
+                            tint: micTint
+                        )
+                        .disabled(!micEnabled)
+                    }
                 )
             )
         }
@@ -767,6 +825,29 @@ private struct SourceMenu: View {
 private struct EmptyState: View {
     let symbol: String
     let tint: Color
+    @Environment(CaptionStream.self) private var stream
+
+    private var status: (title: String, detail: String) {
+        switch stream.state {
+        case .idle:
+            return ("Ready to transcribe", "Press Start to begin capturing and transcribing.")
+        case .checkingPermissions:
+            return ("Checking permissions…", "Allow access to your selected audio sources in System Settings.")
+        case .loadingModel(_, let message):
+            return (message, "Preparing the selected recognition engine.")
+        case .starting:
+            return ("Starting audio capture…", "Connecting to your selected audio devices.")
+        case .running:
+            if max(stream.micLevel, stream.systemLevel) > 0.01 {
+                return ("Audio detected", "Waiting for transcription. Audio activity does not necessarily mean speech.")
+            }
+            return ("Listening…", "Speak or play audio through an enabled source. If nothing appears, check the selected devices.")
+        case .stopping:
+            return ("Stopping…", "Finishing the current transcription.")
+        case .error:
+            return ("Transcription unavailable", "Use the recovery options above, then retry.")
+        }
+    }
 
     var body: some View {
         VStack(spacing: 14) {
@@ -778,11 +859,13 @@ private struct EmptyState: View {
                     .font(.system(size: 38, weight: .light))
                     .foregroundStyle(Color.accentColor.gradient)
             }
-            Text("Waiting for audio…")
+            Text(status.title)
                 .font(.title3.weight(.semibold))
-            Text("Press Start to begin capturing and transcribing.")
+            Text(status.detail)
                 .font(.callout)
                 .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+                .frame(maxWidth: 380)
         }
     }
 }
@@ -1121,6 +1204,7 @@ private struct ScreenshotBubbleBody: View {
 
 private struct LoadingView: View {
     let message: String
+    let isLocal: Bool
 
     var body: some View {
         VStack(spacing: 18) {
@@ -1128,14 +1212,16 @@ private struct LoadingView: View {
                 Circle()
                     .fill(Color.accentColor.opacity(0.15))
                     .frame(width: 110, height: 110)
-                Image(systemName: "brain.head.profile")
+                Image(systemName: isLocal ? "brain.head.profile" : "network")
                     .font(.system(size: 52, weight: .light))
                     .foregroundStyle(Color.accentColor.gradient)
                     .symbolEffect(.pulse, options: .repeating)
             }
             Text(message)
                 .font(.title3.weight(.semibold))
-            Text("First launch loads the chosen Whisper model from the local folder you configured. Subsequent launches reuse the cache.")
+            Text(isLocal
+                 ? "Loading the selected model from your local folder. Later starts can reuse the cache."
+                 : "Connecting to your selected transcription service. This requires internet access and valid credentials.")
                 .font(.callout)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
@@ -1149,52 +1235,61 @@ private struct LoadingView: View {
 
 private struct ErrorView: View {
     let message: String
-    let onDismiss: () -> Void
+    let stream: CaptionStream
+    @Environment(\.openSettings) private var openSettings
+    @State private var detailsExpanded = false
 
     var body: some View {
-        VStack(spacing: 16) {
-            ZStack {
-                Circle()
-                    .fill(Color.orange.opacity(0.18))
-                    .frame(width: 96, height: 96)
-                Image(systemName: "exclamationmark.triangle.fill")
-                    .font(.system(size: 42, weight: .light))
-                    .foregroundStyle(.orange.gradient)
-            }
-            Text("Couldn't start")
-                .font(.title3.weight(.semibold))
-            ScrollView {
-                Text(message)
-                    .font(.system(.callout, design: .monospaced))
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.leading)
-                    .textSelection(.enabled)
-                    .frame(maxWidth: 560, alignment: .leading)
-                    .padding(14)
-                    .background(
-                        RoundedRectangle(cornerRadius: 14, style: .continuous)
-                            .fill(.thinMaterial)
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 14, style: .continuous)
-                            .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.6)
-                    )
-            }
-            .frame(maxWidth: 600, maxHeight: 260)
-            HStack(spacing: 10) {
-                Button("Dismiss", action: onDismiss)
-                    .buttonStyle(.bordered)
-                Menu {
-                    Button("Microphone…") { PermissionsCoordinator.openSettings(for: .microphone) }
-                    Button("Screen Recording…") { PermissionsCoordinator.openSettings(for: .screenRecording) }
-                } label: {
-                    Label("Privacy Settings", systemImage: "lock.shield")
+        VStack(alignment: .leading, spacing: 10) {
+            Label("Transcription unavailable", systemImage: "exclamationmark.triangle.fill")
+                .font(.headline)
+                .foregroundStyle(.orange)
+            Text(stream.isCleaningUp ? "Stopping audio capture…" : "Check the configuration below or retry. Existing captions are preserved.")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+            DisclosureGroup("Error details", isExpanded: $detailsExpanded) {
+                ScrollView {
+                    Text(message)
+                        .font(.callout)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .buttonStyle(.borderedProminent)
+                .frame(maxHeight: 100)
             }
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 10) { recoveryActions }
+                VStack(alignment: .leading, spacing: 8) { recoveryActions }
+            }
+            .disabled(stream.isCleaningUp)
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .padding()
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
+        .onChange(of: message) { _, _ in detailsExpanded = false }
+    }
+
+    @ViewBuilder
+    private var recoveryActions: some View {
+        Button("Retry") { Task { await stream.start() } }
+            .buttonStyle(.borderedProminent)
+        switch stream.errorRecovery {
+        case .microphonePermission:
+            Button("Microphone Permission…") { PermissionsCoordinator.openSettings(for: .microphone) }
+        case .screenRecordingPermission:
+            Button("Screen Recording Permission…") { PermissionsCoordinator.openSettings(for: .screenRecording) }
+        case .speechSettings:
+            Button("Speech Recognition…") { showSettings(.speech) }
+        case .audioSettings:
+            Button("Audio Source Settings…") { showSettings(.privacy) }
+        }
+        Button("Dismiss") { stream.dismissError() }
+    }
+
+    private func showSettings(_ category: SettingsCategoryID) {
+        openSettings()
+        DispatchQueue.main.async {
+            NotificationCenter.default.post(name: .selectSettingsCategory, object: category)
+        }
     }
 }
 

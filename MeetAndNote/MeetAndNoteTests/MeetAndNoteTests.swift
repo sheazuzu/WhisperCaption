@@ -1,12 +1,20 @@
+import AppKit
 import Testing
 @testable import MeetAndNote
 
 struct MeetAndNoteTests {
 
-    @Test func example() async throws {
-        // Write your test here and use APIs like `#expect(...)` to check expected conditions.
-        // Swift Testing Documentation
-        // https://developer.apple.com/documentation/testing
+    @Test func allPresenceModesUseRegularActivation() {
+        for mode in AppPresenceMode.allCases {
+            #expect(mode.activationPolicy == .regular)
+            #expect(mode.showsMenuBarItem)
+        }
+    }
+
+    @MainActor
+    @Test func presenceLoadsWithDockAndMenuBar() {
+        #expect(SettingsStore.loadAppPresenceMode() == .both)
+        #expect(SettingsStore().appPresenceMode == .both)
     }
 
 }

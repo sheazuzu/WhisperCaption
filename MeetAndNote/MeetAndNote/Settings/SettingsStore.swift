@@ -32,12 +32,9 @@ nonisolated enum TranscriptionEngineKind: String, Sendable, Codable, CaseIterabl
     }
 }
 
-/// Where the app surfaces in the system. The menu-bar status item is
-/// non-negotiable — it's always mounted so the user can always reach
-/// the app even when no windows are visible. The Dock icon is the only
-/// variable: `.menuBar` hides it, `.both` shows it.
+/// The app always appears in the Dock and menu bar.
 nonisolated enum AppPresenceMode: String, Sendable, Codable, CaseIterable, Identifiable {
-    /// Menu-bar icon only — no Dock icon, no Cmd-Tab entry. Default.
+    /// Legacy persisted value; uses regular activation like `.both`.
     case menuBar = "menu_bar"
     /// Both — Dock icon AND menu-bar entry.
     case both
@@ -51,14 +48,7 @@ nonisolated enum AppPresenceMode: String, Sendable, Codable, CaseIterable, Ident
         }
     }
 
-    /// Activation policy that matches the chosen presence: `.accessory`
-    /// hides the Dock icon (and Cmd-Tab entry); `.regular` keeps it.
-    var activationPolicy: NSApplication.ActivationPolicy {
-        switch self {
-        case .menuBar: return .accessory
-        case .both:    return .regular
-        }
-    }
+    var activationPolicy: NSApplication.ActivationPolicy { .regular }
 
     /// Menu-bar item is always shown — kept for call-site clarity even
     /// though it's now a constant.
@@ -189,6 +179,19 @@ final class SettingsStore {
     var captureMicrophone: Bool {
         didSet {
             UserDefaults.standard.set(captureMicrophone, forKey: Keys.captureMicrophone)
+        }
+    }
+
+    /// When false, the app never starts the system-audio pipeline: no
+    /// SystemCapture, no system TranscriptionEngine, no system column in
+    /// the UI. Useful when the user only wants to transcribe their own
+    /// voice (e.g. dictation) and doesn't want any speaker output being
+    /// routed through ScreenCaptureKit. Must not be turned off at the
+    /// same time as `captureMicrophone` — CaptionStream will refuse to
+    /// start if both are off, since there'd be nothing to transcribe.
+    var captureSystemAudio: Bool {
+        didSet {
+            UserDefaults.standard.set(captureSystemAudio, forKey: Keys.captureSystemAudio)
         }
     }
 
@@ -609,6 +612,12 @@ final class SettingsStore {
             self.captureMicrophone = defaults.bool(forKey: Keys.captureMicrophone)
         }
 
+        if defaults.object(forKey: Keys.captureSystemAudio) == nil {
+            self.captureSystemAudio = true
+        } else {
+            self.captureSystemAudio = defaults.bool(forKey: Keys.captureSystemAudio)
+        }
+
         // Default ON — most users who hit this flag are on speakerphone
         // and want the dedup. Headphone users won't notice it since the
         // system-audio RMS gate stays low on their mic path.
@@ -723,13 +732,10 @@ final class SettingsStore {
         return try? JSONDecoder().decode(T.self, from: data)
     }
 
-    /// Reads `appPresenceMode` straight from `UserDefaults` without
-    /// constructing a full `SettingsStore`. Called early in app launch so
-    /// the activation policy can be applied before the Dock has a chance
-    /// to draw the icon.
+    /// Normalizes legacy menu-bar-only preferences before windows are created.
     static func loadAppPresenceMode() -> AppPresenceMode {
-        let raw = UserDefaults.standard.string(forKey: Keys.appPresenceMode) ?? ""
-        return AppPresenceMode(rawValue: raw) ?? .menuBar
+        UserDefaults.standard.set(AppPresenceMode.both.rawValue, forKey: Keys.appPresenceMode)
+        return .both
     }
 
     /// Loads per-HUD opacity / always-on-top / show-on-all-spaces from
@@ -766,6 +772,7 @@ final class SettingsStore {
     private enum Keys {
         static let windowsHiddenFromCapture = "MeetAndNote.settings.windowsHiddenFromCapture"
         static let captureMicrophone        = "MeetAndNote.settings.captureMicrophone"
+        static let captureSystemAudio       = "MeetAndNote.settings.captureSystemAudio"
         static let suppressMicWhileSystemPlays = "MeetAndNote.settings.suppressMicWhileSystemPlays"
         static let autoScrollMainHUD        = "MeetAndNote.settings.autoScrollMainHUD"
         static let mainHUDVisible           = "MeetAndNote.settings.mainHUDVisible"

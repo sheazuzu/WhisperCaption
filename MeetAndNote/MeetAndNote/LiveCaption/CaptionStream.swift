@@ -58,7 +58,29 @@ final class CaptionStream {
 
     // MARK: - Observable state
 
+    enum ErrorRecovery {
+        case speechSettings, audioSettings, microphonePermission, screenRecordingPermission
+    }
+
+    private(set) var errorRecovery: ErrorRecovery = .speechSettings
+    private(set) var isCleaningUp = false
+    private(set) var activeMicrophone = false
+    private(set) var activeSystemAudio = false
+    private(set) var activeEngine: TranscriptionEngineKind = .whisper
     private(set) var state: State = .idle
+
+    var hasPendingSourceChanges: Bool {
+        state.isRunning && (
+            activeMicrophone != (settingsStore?.captureMicrophone ?? true) ||
+            activeSystemAudio != (settingsStore?.captureSystemAudio ?? true)
+        )
+    }
+
+    func applySourceChanges() async {
+        guard state.isRunning else { return }
+        await stop()
+        await start()
+    }
     private(set) var captions: [Caption] = []
     private(set) var elapsedSeconds: TimeInterval = 0
     /// Live RMS levels per source (peak-hold with decay), 0...~1.
@@ -142,6 +164,7 @@ final class CaptionStream {
         let tokenizerFolderPath: String?
         let vocabularyHint: String
         let captureMic: Bool
+        let captureSystem: Bool
     }
 
     init() {
@@ -160,16 +183,29 @@ final class CaptionStream {
     }
 
     func start() async {
-        guard !state.isRunning, !state.isBusy else { return }
+        guard !state.isRunning, !state.isBusy, !isCleaningUp else { return }
+        errorRecovery = .audioSettings
+        activeEngine = settingsStore?.transcriptionEngine ?? .whisper
         // Captions are PRESERVED across Stop/Start cycles — the user wipes
         // them explicitly. Auto-wiping on Start was surprising in practice
         // (user pauses to re-read, then resumes and loses context).
-        // Snapshot the mic flag at start time so toggling the setting
-        // mid-session doesn't half-tear-down the running pipeline.
-        let captureMic = settingsStore?.captureMicrophone ?? true
-        // Reset the unused side of the UI to a clean zero so the meter
-        // doesn't show a stale level from a previous session.
-        if !captureMic { micLevel = 0 }
+        // Snapshot the mic/system flags at start time so toggling the
+        // settings mid-session doesn't half-tear-down the running pipeline.
+        let captureMic    = settingsStore?.captureMicrophone  ?? true
+        let captureSystem = settingsStore?.captureSystemAudio ?? true
+
+        // Sanity: at least one source must be enabled, otherwise there's
+        // nothing to transcribe. Surface a human-readable error instead
+        // of silently starting an empty session.
+        guard captureMic || captureSystem else {
+            state = .error("Both Microphone and System Audio are turned off. Turn at least one on in Settings → Privacy (or via the toggle on the Main HUD) before starting.")
+            return
+        }
+
+        // Reset the unused side(s) of the UI to a clean zero so the
+        // meter doesn't show a stale level from a previous session.
+        if !captureMic    { micLevel    = 0 }
+        if !captureSystem { systemLevel = 0 }
         // Reset the speaker-bleed gate so the mic doesn't start muted
         // based on a timestamp recorded during a previous Start cycle.
         lastSystemAudioTime = 0
@@ -178,6 +214,7 @@ final class CaptionStream {
         state = .checkingPermissions
 
         if captureMic {
+            errorRecovery = .microphonePermission
             let micStatus = await PermissionsCoordinator.requestMic()
             guard micStatus == .granted else {
                 state = .error("Microphone access denied. Open System Settings → Privacy & Security → Microphone, or turn off ‘Capture microphone’ in Settings.")
@@ -185,27 +222,34 @@ final class CaptionStream {
             }
         }
 
-        let screenProbe = await PermissionsCoordinator.requestScreenRecording()
-        guard screenProbe.status == .granted else {
-            var lines = [
-                "Screen Recording access denied even though the toggle in System Settings may be on.",
-                "On macOS this can mean TCC has a stale entry for an older build of MeetAndNote.",
-                "",
-                "Fix it from Terminal (one line):",
-                "    tccutil reset ScreenCapture com.sheazuzu.MeetAndNote && tccutil reset Microphone com.sheazuzu.MeetAndNote",
-                "",
-                "Then quit MeetAndNote (⌘Q), relaunch, press Start, accept the fresh prompt, quit again, relaunch."
-            ]
-            if let detail = screenProbe.underlyingError {
-                lines.append("")
-                lines.append("Underlying error: \(detail)")
+        // Screen Recording is only needed when we actually tap system
+        // audio via ScreenCaptureKit. If the user disabled system-audio
+        // capture (mic-only session), skip the prompt entirely.
+        if captureSystem {
+            errorRecovery = .screenRecordingPermission
+            let screenProbe = await PermissionsCoordinator.requestScreenRecording()
+            guard screenProbe.status == .granted else {
+                var lines = [
+                    "Screen Recording access denied even though the toggle in System Settings may be on.",
+                    "On macOS this can mean TCC has a stale entry for an older build of MeetAndNote.",
+                    "",
+                    "Fix it from Terminal (one line):",
+                    "    tccutil reset ScreenCapture com.sheazuzu.MeetAndNote && tccutil reset Microphone com.sheazuzu.MeetAndNote",
+                    "",
+                    "Then quit MeetAndNote (⌘Q), relaunch, press Start, accept the fresh prompt, quit again, relaunch."
+                ]
+                if let detail = screenProbe.underlyingError {
+                    lines.append("")
+                    lines.append("Underlying error: \(detail)")
+                }
+                state = .error(lines.joined(separator: "\n"))
+                return
             }
-            state = .error(lines.joined(separator: "\n"))
-            return
         }
 
         // 2) Engine load. Skip the mic engine entirely when mic is disabled.
-        let engineKind = settingsStore?.transcriptionEngine ?? .whisper
+        errorRecovery = .speechSettings
+        let engineKind = activeEngine
         let model = settingsStore?.whisperModel ?? .small
         let hint = settingsStore?.whisperVocabularyHint ?? ""
         let dgKey = settingsStore?.deepgramAPIKey ?? ""
@@ -228,13 +272,18 @@ final class CaptionStream {
         // that match the current configuration, adopt them and return —
         // their `prepare()` may already be done, so we'll skip the model
         // load entirely below.
-        let preloadKey = currentWhisperConfigKey(captureMic: captureMic)
+        let preloadKey = currentWhisperConfigKey(captureMic: captureMic, captureSystem: captureSystem)
         let adoptedPreload: (mic: WhisperEngine?, system: WhisperEngine?)? = {
             guard engineKind == .whisper,
                   let key = preloadKey,
-                  preloadedConfigKey == key,
-                  let systemEng = preloadedSystemEngine else { return nil }
-            let micEng = captureMic ? preloadedMicEngine : nil
+                  preloadedConfigKey == key else { return nil }
+            let micEng    = captureMic    ? preloadedMicEngine    : nil
+            let systemEng = captureSystem ? preloadedSystemEngine : nil
+            // If the side we actually need wasn't preloaded (e.g. user
+            // toggled the flag after the preload ran), fall through to
+            // the fresh-build path below instead of adopting a partial.
+            if captureMic    && micEng    == nil { return nil }
+            if captureSystem && systemEng == nil { return nil }
             return (micEng, systemEng)
         }()
 
@@ -265,14 +314,17 @@ final class CaptionStream {
             if let adopted = adoptedPreload?.mic { return adopted }
             return captureMic ? makeEngine(.microphone) : nil
         }()
-        let systemEngineMaybe: (any TranscriptionEngine)? = {
+        let systemEngine: (any TranscriptionEngine)? = {
             if let adopted = adoptedPreload?.system { return adopted }
-            return makeEngine(.system)
+            return captureSystem ? makeEngine(.system) : nil
         }()
-        guard let systemEngine: any TranscriptionEngine = systemEngineMaybe else {
-            state = .error("Could not initialise the chosen transcription engine. Check Settings → Speech Recognition.")
-            return
-        }
+
+        // Both-off was rejected up top, so at least one of these must be
+        // non-nil. If the user selected an engine we failed to build
+        // (e.g. Whisper without a model folder) we surface it here.
+        if captureMic    && micEngine    == nil { state = .error("Could not initialise the chosen transcription engine. Check Settings → Speech Recognition."); return }
+        if captureSystem && systemEngine == nil { state = .error("Could not initialise the chosen transcription engine. Check Settings → Speech Recognition."); return }
+
         if adoptedPreload != nil {
             // Caller owns these now; preload pool is empty until stop().
             preloadedMicEngine = nil
@@ -295,18 +347,24 @@ final class CaptionStream {
         }()
         state = .loadingModel(progress: 0, message: loadingMessage)
 
-        if let micEngine {
+        // Prepare only the engines we actually built. All four combinations
+        // (mic+system / mic-only / system-only) are supported.
+        if let micEngine, let systemEngine {
             async let micLoad: Void = micEngine.prepare()
             async let systemLoad: Void = systemEngine.prepare()
             _ = await (micLoad, systemLoad)
-            if case .failed(let m) = await micEngine.loadStateSnapshot() {
-                state = .error(m)
-                return
-            }
-        } else {
+        } else if let micEngine {
+            await micEngine.prepare()
+        } else if let systemEngine {
             await systemEngine.prepare()
         }
-        if case .failed(let m) = await systemEngine.loadStateSnapshot() {
+        if let micEngine, case .failed(let m) = await micEngine.loadStateSnapshot() {
+            await teardown()
+            state = .error(m)
+            return
+        }
+        if let systemEngine, case .failed(let m) = await systemEngine.loadStateSnapshot() {
+            await teardown()
             state = .error(m)
             return
         }
@@ -314,9 +372,9 @@ final class CaptionStream {
         // 3) Capture
         state = .starting
         let mic: MicCapture? = captureMic ? MicCapture() : nil
-        let system = SystemCapture()
+        let system: SystemCapture? = captureSystem ? SystemCapture() : nil
         mic?.setPreferredInput(uid: routing.preferredMicUID)
-        system.setPreferredOutput(uid: routing.preferredOutputUID)
+        system?.setPreferredOutput(uid: routing.preferredOutputUID)
         self.micCapture = mic
         self.systemCapture = system
 
@@ -325,17 +383,21 @@ final class CaptionStream {
                 try mic.start()
             } catch {
                 await teardown()
+                errorRecovery = .audioSettings
                 state = .error("Microphone capture failed: \(String(describing: error))")
                 return
             }
         }
 
-        do {
-            try await system.start()
-        } catch {
-            await teardown()
-            state = .error("System audio capture failed: \(String(describing: error)). Did you grant Screen Recording and relaunch?")
-            return
+        if let system {
+            do {
+                try await system.start()
+            } catch {
+                await teardown()
+                errorRecovery = .screenRecordingPermission
+                state = .error("System audio capture failed: \(String(describing: error)). Did you grant Screen Recording and relaunch?")
+                return
+            }
         }
 
         startPumps(mic: mic, system: system, micEngine: micEngine, systemEngine: systemEngine)
@@ -345,8 +407,10 @@ final class CaptionStream {
         startedAt = now
         startElapsedTimer(from: now)
 
+        activeMicrophone = captureMic
+        activeSystemAudio = captureSystem
         state = .running
-        log.info("caption stream started (engine=\(engineKind.rawValue, privacy: .public) mic=\(captureMic, privacy: .public))")
+        log.info("caption stream started (engine=\(engineKind.rawValue, privacy: .public) mic=\(captureMic, privacy: .public) system=\(captureSystem, privacy: .public))")
     }
 
     func stop() async {
@@ -385,6 +449,10 @@ final class CaptionStream {
         systemEngine = nil
 
         startedAt = nil
+        activeMicrophone = false
+        activeSystemAudio = false
+        micLevel = 0
+        systemLevel = 0
         state = .idle
         log.info("caption stream stopped")
 
@@ -575,6 +643,7 @@ final class CaptionStream {
     }
 
     func dismissError() {
+        guard !isCleaningUp else { return }
         if case .error = state { state = .idle }
     }
 
@@ -656,9 +725,9 @@ final class CaptionStream {
 
     private func startPumps(
         mic: MicCapture?,
-        system: SystemCapture,
+        system: SystemCapture?,
         micEngine: (any TranscriptionEngine)?,
-        systemEngine: any TranscriptionEngine
+        systemEngine: (any TranscriptionEngine)?
     ) {
         if let mic, let micEngine {
             micPump = Task {
@@ -706,33 +775,35 @@ final class CaptionStream {
                 }
             }
         }
-        systemPump = Task {
-            for await event in system.events {
-                switch event {
-                case .samples(let s, let rms):
-                    self.updateSystemLevel(rms)
-                    // Mark the system as "actively playing" so the mic
-                    // pump drops its concurrent samples. We stamp with
-                    // CACurrentMediaTime (monotonic, not affected by
-                    // wall-clock jumps) and let the mic side decide
-                    // the hold-off window.
-                    if rms >= self.micDuckRMSThreshold {
-                        self.lastSystemAudioTime = CACurrentMediaTime()
+        if let system, let systemEngine {
+            systemPump = Task {
+                for await event in system.events {
+                    switch event {
+                    case .samples(let s, let rms):
+                        self.updateSystemLevel(rms)
+                        // Mark the system as "actively playing" so the mic
+                        // pump drops its concurrent samples. We stamp with
+                        // CACurrentMediaTime (monotonic, not affected by
+                        // wall-clock jumps) and let the mic side decide
+                        // the hold-off window.
+                        if rms >= self.micDuckRMSThreshold {
+                            self.lastSystemAudioTime = CACurrentMediaTime()
+                        }
+                        await systemEngine.ingest(s)
+                    case .error(let e):
+                        self.flagError("System audio error: \(e)")
+                        return
                     }
-                    await systemEngine.ingest(s)
-                case .error(let e):
-                    self.flagError("System audio error: \(e)")
-                    return
                 }
             }
-        }
-        systemCaptionPump = Task { [weak self] in
-            for await caption in systemEngine.captions {
-                guard let self else { return }
-                let config = self.currentSplitterConfig()
-                let outputs = self.bubbleSplitter.process(caption, config: config)
-                for c in outputs {
-                    self.applyCaption(c)
+            systemCaptionPump = Task { [weak self] in
+                for await caption in systemEngine.captions {
+                    guard let self else { return }
+                    let config = self.currentSplitterConfig()
+                    let outputs = self.bubbleSplitter.process(caption, config: config)
+                    for c in outputs {
+                        self.applyCaption(c)
+                    }
                 }
             }
         }
@@ -849,13 +920,15 @@ final class CaptionStream {
     /// it also surfaces the message to the UI state so the user sees
     /// the actual cause (dead mic device, screen-recording revoked
     /// mid-session, etc.).
-    private func flagError(_ message: String) {
-        log.error("\(message, privacy: .public)")
-        // Only overwrite state if we're actually running. If we're
-        // already stopping / stopped / errored, keep the earlier
-        // message (which is usually the more specific one).
-        if state.isRunning {
-            state = .error(message)
+    private func flagError(_ message: String, recovery: ErrorRecovery = .audioSettings) {
+        guard state.isRunning else { return }
+        log.error("\(message, privacy: .private)")
+        errorRecovery = recovery
+        isCleaningUp = true
+        state = .error(message)
+        Task {
+            await teardown()
+            isCleaningUp = false
         }
     }
 
@@ -866,7 +939,7 @@ final class CaptionStream {
     /// so the user can act on it.
     private func startEngineHealthMonitor(
         micEngine: (any TranscriptionEngine)?,
-        systemEngine: any TranscriptionEngine
+        systemEngine: (any TranscriptionEngine)?
     ) {
         engineHealthTask?.cancel()
         engineHealthTask = Task { [weak self] in
@@ -876,22 +949,14 @@ final class CaptionStream {
                 guard let self else { return }
                 guard self.state.isRunning else { return }
 
-                if let micEngine {
-                    if case .failed(let m) = await micEngine.loadStateSnapshot() {
-                        await MainActor.run {
-                            guard self.state.isRunning else { return }
-                            self.state = .error(m)
-                        }
-                        await self.teardown()
-                        return
-                    }
+                if let micEngine, case .failed(let m) = await micEngine.loadStateSnapshot() {
+                    guard !Task.isCancelled else { return }
+                    self.flagError(m, recovery: .speechSettings)
+                    return
                 }
-                if case .failed(let m) = await systemEngine.loadStateSnapshot() {
-                    await MainActor.run {
-                        guard self.state.isRunning else { return }
-                        self.state = .error(m)
-                    }
-                    await self.teardown()
+                if let systemEngine, case .failed(let m) = await systemEngine.loadStateSnapshot() {
+                    guard !Task.isCancelled else { return }
+                    self.flagError(m, recovery: .speechSettings)
                     return
                 }
             }
@@ -909,6 +974,17 @@ final class CaptionStream {
     }
 
     private func teardown() async {
+        elapsedTask?.cancel()
+        elapsedTask = nil
+        micPump?.cancel()
+        systemPump?.cancel()
+        micCaptionPump?.cancel()
+        systemCaptionPump?.cancel()
+        activeMicrophone = false
+        activeSystemAudio = false
+        micLevel = 0
+        systemLevel = 0
+        startedAt = nil
         bubbleSilenceTask?.cancel()
         bubbleSilenceTask = nil
         engineHealthTask?.cancel()
@@ -920,8 +996,18 @@ final class CaptionStream {
         systemCapture = nil
         await micEngine?.close()
         await systemEngine?.close()
+        await micPump?.value
+        await systemPump?.value
+        await micCaptionPump?.value
+        await systemCaptionPump?.value
+        micPump = nil
+        systemPump = nil
+        micCaptionPump = nil
+        systemCaptionPump = nil
         micEngine = nil
         systemEngine = nil
+        micLevel = 0
+        systemLevel = 0
     }
 
     // MARK: - Whisper preload
@@ -930,16 +1016,20 @@ final class CaptionStream {
     /// "is the preload still valid?" comparison. Returns nil if the user
     /// hasn't picked Whisper or hasn't pointed at a model folder yet
     /// (no preload to do).
-    private func currentWhisperConfigKey(captureMic: Bool) -> WhisperConfigKey? {
+    private func currentWhisperConfigKey(captureMic: Bool, captureSystem: Bool) -> WhisperConfigKey? {
         guard let s = settingsStore,
               s.transcriptionEngine == .whisper,
               let folder = s.whisperModelFolderURL else { return nil }
+        // Nothing to preload if both sides are off; caller handles the
+        // "refuse to start" error.
+        guard captureMic || captureSystem else { return nil }
         return WhisperConfigKey(
             model: s.whisperModel,
             modelFolderPath: folder.path,
             tokenizerFolderPath: s.whisperTokenizerFolderURL?.path,
             vocabularyHint: s.whisperVocabularyHint,
-            captureMic: captureMic
+            captureMic: captureMic,
+            captureSystem: captureSystem
         )
     }
 
@@ -953,11 +1043,13 @@ final class CaptionStream {
         // already hold the model; the preload would double the footprint.
         guard !state.isRunning, !state.isBusy else { return }
 
-        let captureMic = settingsStore?.captureMicrophone ?? true
-        let newKey = currentWhisperConfigKey(captureMic: captureMic)
+        let captureMic    = settingsStore?.captureMicrophone  ?? true
+        let captureSystem = settingsStore?.captureSystemAudio ?? true
+        let newKey = currentWhisperConfigKey(captureMic: captureMic, captureSystem: captureSystem)
 
         if newKey == nil {
-            // User is on a cloud engine — make sure nothing is held.
+            // User is on a cloud engine (or has both sources off) — make
+            // sure nothing is held.
             preloadTask?.cancel()
             preloadTask = nil
             if preloadedMicEngine != nil || preloadedSystemEngine != nil {
@@ -970,7 +1062,7 @@ final class CaptionStream {
                     await mic?.close()
                     await system?.close()
                 }
-                log.info("whisper preload released (engine != whisper)")
+                log.info("whisper preload released (engine != whisper or no sources)")
             }
             return
         }
@@ -997,7 +1089,8 @@ final class CaptionStream {
         let model = s.whisperModel
         let hint = s.whisperVocabularyHint
         let tokenizerFolder = s.whisperTokenizerFolderURL
-        let willCaptureMic = captureMic
+        let willCaptureMic    = captureMic
+        let willCaptureSystem = captureSystem
 
         let mic: WhisperEngine? = willCaptureMic ? WhisperEngine(
             source: .microphone,
@@ -1007,29 +1100,31 @@ final class CaptionStream {
             tokenizerFolder: tokenizerFolder,
             settings: languages
         ) : nil
-        let system = WhisperEngine(
+        let system: WhisperEngine? = willCaptureSystem ? WhisperEngine(
             source: .system,
             model: model,
             vocabularyHint: hint,
             modelFolder: folder,
             tokenizerFolder: tokenizerFolder,
             settings: languages
-        )
+        ) : nil
 
         preloadedMicEngine = mic
         preloadedSystemEngine = system
         preloadedConfigKey = newKey
 
         let preloadKey = newKey
-        log.info("whisper preload starting (model=\(model.rawValue, privacy: .public), mic=\(willCaptureMic, privacy: .public))")
+        log.info("whisper preload starting (model=\(model.rawValue, privacy: .public), mic=\(willCaptureMic, privacy: .public), system=\(willCaptureSystem, privacy: .public))")
         preloadTask = Task { [weak self] in
             // Both `prepare()` calls run concurrently — the model files
             // are the same so disk cache warms once.
-            if let mic {
+            if let mic, let system {
                 async let micLoad: Void = mic.prepare()
                 async let systemLoad: Void = system.prepare()
                 _ = await (micLoad, systemLoad)
-            } else {
+            } else if let mic {
+                await mic.prepare()
+            } else if let system {
                 await system.prepare()
             }
             guard let self else { return }
@@ -1039,7 +1134,7 @@ final class CaptionStream {
             if self.preloadedConfigKey != preloadKey {
                 Task {
                     await mic?.close()
-                    await system.close()
+                    await system?.close()
                 }
             } else {
                 self.log.info("whisper preload ready")
@@ -1059,6 +1154,7 @@ final class CaptionStream {
             _ = s.whisperTokenizerFolderPath
             _ = s.whisperVocabularyHint
             _ = s.captureMicrophone
+            _ = s.captureSystemAudio
         } onChange: { [weak self] in
             Task { @MainActor [weak self] in
                 self?.preloadWhisperIfNeeded()

@@ -26,7 +26,6 @@ struct AboutSection: View {
             AboutHeroCard(version: version, build: build)
             AboutHowItWorksCard()
             AboutSeeForYourselfCard()
-            AboutTipJarCard()
             AboutContactCard()
             AboutDiagnosticsCard()
             AboutBuildMetadataCard(version: version, build: build, bundleID: bundleID)
@@ -278,27 +277,6 @@ private struct AboutStepBadge: View {
             Text(text)
                 .font(.caption.weight(.medium))
                 .foregroundStyle(.secondary)
-        }
-    }
-}
-
-// MARK: - Tip jar shortcut
-
-private struct AboutTipJarCard: View {
-
-    var body: some View {
-        SettingsCard(title: nil, footer: nil) {
-            AboutLinkRow(
-                icon: "cup.and.saucer.fill",
-                tint: .orange,
-                title: "Tip the author a coffee",
-                subtitle: "If MeetAndNote saved you time, send a stablecoin tip on Ethereum mainnet. No fees skimmed."
-            ) {
-                NotificationCenter.default.post(
-                    name: .selectSettingsCategory,
-                    object: SettingsCategoryID.tipJar
-                )
-            }
         }
     }
 }

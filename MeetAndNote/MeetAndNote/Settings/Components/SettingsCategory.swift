@@ -58,7 +58,6 @@ nonisolated enum SettingsCategoryID: String, CaseIterable, Identifiable, Hashabl
     case bubbles
     case translation
     case chatHistory
-    case tipJar
     case about
 
     var id: String { rawValue }
@@ -211,24 +210,6 @@ extension SettingsCategoryID {
                 ]
             )
 
-        case .tipJar:
-            return .init(
-                id: .tipJar,
-                title: "Tip Jar",
-                subtitle: "Buy the author a coffee in crypto",
-                systemImage: "cup.and.saucer.fill",
-                tint: .orange,
-                group: .system,
-                keywords: [
-                    "tip", "tip jar", "tipjar",
-                    "donate", "donation", "donations",
-                    "coffee", "support", "thanks",
-                    "crypto", "stablecoin", "stablecoins",
-                    "usdc", "usdt", "eurc",
-                    "ethereum", "erc20", "erc-20",
-                ]
-            )
-
         case .about:
             return .init(
                 id: .about,
@@ -258,7 +239,6 @@ extension SettingsCategoryID {
         case .bubbles:       BubblesSection()
         case .translation:   TranslationSection()
         case .chatHistory:   ChatHistorySection()
-        case .tipJar:        TipJarSection()
         case .about:         AboutSection()
         }
     }
@@ -318,9 +298,7 @@ struct SettingsRegistry {
 
 extension Notification.Name {
     /// Request the Settings window to switch its sidebar selection to a
-    /// specific category. `object` carries the `SettingsCategoryID`. Used
-    /// by deep-links from About → Tip Jar and from the menu-bar Tip Jar
-    /// item. `SettingsView` observes this and updates its `selection`
-    /// binding.
+    /// specific category. `object` carries the `SettingsCategoryID`.
+    /// `SettingsView` observes this and updates its `selection` binding.
     static let selectSettingsCategory = Notification.Name("meetandnote.selectSettingsCategory")
 }

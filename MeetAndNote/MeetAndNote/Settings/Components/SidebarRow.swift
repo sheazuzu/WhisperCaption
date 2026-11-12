@@ -72,7 +72,6 @@ struct SidebarRow: View {
         SidebarRow(descriptor: SettingsCategoryID.privacy.descriptor)
         SidebarRow(descriptor: SettingsCategoryID.hotkeys.descriptor)
         SidebarRow(descriptor: SettingsCategoryID.speech.descriptor)
-        SidebarRow(descriptor: SettingsCategoryID.tipJar.descriptor)
         SidebarRow(descriptor: SettingsCategoryID.about.descriptor)
     }
     .listStyle(.sidebar)

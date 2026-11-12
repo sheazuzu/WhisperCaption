@@ -42,10 +42,6 @@ final class MenuBarController {
     /// Stop toggle, so a fresh session can't be created mid-transition.
     @ObservationIgnored private let newChatItem: NSMenuItem
 
-    /// "Show in Dock" toggle. Held to flip its checkmark when the user
-    /// changes presence mode from anywhere.
-    @ObservationIgnored private let dockItem: NSMenuItem
-
     /// "Translation → Off" item. Held to flip its checkmark live when
     /// the user toggles translation from anywhere.
     @ObservationIgnored private var translationOffItem: NSMenuItem?
@@ -79,7 +75,6 @@ final class MenuBarController {
         self.menu = NSMenu()
         self.toggleItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
         self.newChatItem = NSMenuItem(title: "New Chat", action: nil, keyEquivalent: "")
-        self.dockItem = NSMenuItem(title: "Show in Dock", action: nil, keyEquivalent: "")
 
         configureMenu()
 
@@ -128,26 +123,10 @@ final class MenuBarController {
 
         menu.addItem(.separator())
 
-        let tipJarItem = NSMenuItem(title: "Tip Jar…", action: #selector(openTipJar), keyEquivalent: "")
-        tipJarItem.target = self
-        menu.addItem(tipJarItem)
-
-        menu.addItem(.separator())
-
         // ⌘, matches the standard "open Settings" shortcut.
         let settingsItem = NSMenuItem(title: "Settings…", action: #selector(openSettings), keyEquivalent: ",")
         settingsItem.target = self
         menu.addItem(settingsItem)
-
-        menu.addItem(.separator())
-
-        // Show in Dock — flips between `.menuBar` (Dock hidden) and `.both`
-        // (Dock visible). Doesn't expose the third option (`.dock` only)
-        // because picking that from this menu would tear down the menu —
-        // there'd be no way back without opening Settings.
-        dockItem.target = self
-        dockItem.action = #selector(toggleDockPresence)
-        menu.addItem(dockItem)
 
         menu.addItem(.separator())
 
@@ -255,7 +234,6 @@ final class MenuBarController {
             button.contentTintColor = s.isRunning ? .systemRed : nil
         }
 
-        dockItem.state = (settings?.appPresenceMode == .both) ? .on : .off
         refreshTranslationItems()
     }
 
@@ -378,25 +356,6 @@ final class MenuBarController {
         settings.translationEnabled = true
     }
 
-    /// Open Settings and jump straight to the Tip Jar page. Posts the
-    /// category-selection notification one main-queue hop after the open
-    /// call so `SettingsView` has mounted (and subscribed) by the time
-    /// we ask it to change pages.
-    @objc private func openTipJar() {
-        NSApp.activate(ignoringOtherApps: true)
-        if let action = openSettingsAction {
-            action()
-        } else {
-            NSApp.sendAction(NSSelectorFromString("showSettingsWindow:"), to: nil, from: nil)
-        }
-        DispatchQueue.main.async {
-            NotificationCenter.default.post(
-                name: .selectSettingsCategory,
-                object: SettingsCategoryID.tipJar
-            )
-        }
-    }
-
     @objc private func openSettings() {
         // Activate first so the Settings window comes to the front in
         // `.accessory` mode (it would otherwise open behind whatever app
@@ -411,18 +370,6 @@ final class MenuBarController {
         // but works fine for `.regular`/`.both` users until the SwiftUI
         // bridge installs the real action.
         NSApp.sendAction(NSSelectorFromString("showSettingsWindow:"), to: nil, from: nil)
-    }
-
-    @objc private func toggleDockPresence() {
-        guard let settings else { return }
-        switch settings.appPresenceMode {
-        case .both:
-            // Was visible in both → drop the Dock icon. Status item stays.
-            settings.appPresenceMode = .menuBar
-        case .menuBar:
-            // Was menu-bar only → bring the Dock icon back.
-            settings.appPresenceMode = .both
-        }
     }
 
     @objc private func quit() {

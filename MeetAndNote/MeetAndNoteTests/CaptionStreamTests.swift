@@ -339,6 +339,60 @@ struct CaptionStreamTests {
         #expect(stream.state == .idle)
     }
 
+    @Test("source configuration failure and dismissal preserve existing captions")
+    func sourceFailurePreservesCaptions() async throws {
+        let temp = try TempHistory.make()
+        defer { temp.cleanup() }
+        let settings = SettingsStore()
+        let oldMic = settings.captureMicrophone
+        let oldSystem = settings.captureSystemAudio
+        let oldEngine = settings.transcriptionEngine
+        let oldChat = settings.activeChatID
+        defer {
+            settings.captureMicrophone = oldMic
+            settings.captureSystemAudio = oldSystem
+            settings.transcriptionEngine = oldEngine
+            settings.activeChatID = oldChat
+        }
+        settings.transcriptionEngine = .deepgram
+        settings.captureMicrophone = false
+        settings.captureSystemAudio = false
+        settings.activeChatID = nil
+        let stream = CaptionStream()
+        stream.attach(settings: settings, history: temp.store)
+        stream.appendScreenshot(pngData: CaptionFixtures.tinyPNG, label: "Existing context")
+        let ids = stream.captions.map(\.id)
+
+        await stream.start()
+
+        guard case .error = stream.state else {
+            Issue.record("Both sources disabled must fail before requesting permissions")
+            return
+        }
+        #expect(stream.errorRecovery == .audioSettings)
+        #expect(stream.captions.map(\.id) == ids)
+        #expect(!stream.activeMicrophone)
+        #expect(!stream.activeSystemAudio)
+        #expect(!stream.hasPendingSourceChanges)
+        #expect(!stream.isCleaningUp)
+        stream.dismissError()
+        #expect(stream.state == .idle)
+        #expect(stream.captions.map(\.id) == ids)
+        stream.flushNow()
+    }
+
+    @Test("applying source changes while idle does not start capture")
+    func applySourcesWhileIdleIsNoOp() async {
+        let stream = CaptionStream()
+        await stream.applySourceChanges()
+        #expect(stream.state == .idle)
+        #expect(!stream.activeMicrophone)
+        #expect(!stream.activeSystemAudio)
+        #expect(!stream.hasPendingSourceChanges)
+        #expect(stream.micLevel == 0)
+        #expect(stream.systemLevel == 0)
+    }
+
     @Test("State.isRunning / isBusy classification")
     func stateClassification() {
         #expect(CaptionStream.State.idle.isRunning == false)

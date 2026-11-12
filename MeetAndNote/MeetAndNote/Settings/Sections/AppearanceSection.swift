@@ -68,14 +68,12 @@ struct AppearanceSection: View {
                 }
             }
 
-            // Windows: dock presence + target display + reset
+            // Windows: target display + reset
             SettingsCard(
                 title: "Windows",
-                footer: "Menu-bar status item is always present (primary entry point). Dock icon is optional. Target display tells every window which monitor to land on. Reset clears saved window sizes/positions and re-centres them on the main display — use it when a window has wandered off all displays."
+                footer: "MeetAndNote is always available in the Dock and menu bar. You can also open Settings from the gear button on the Main HUD. Target display tells every window which monitor to land on. Reset clears saved window sizes/positions and re-centres them on the main display — use it when a window has wandered off all displays."
             ) {
                 VStack(spacing: 0) {
-                    dockRow(store: store)
-                    SettingsRowDivider()
                     targetDisplayRow(store: store)
                     SettingsRowDivider()
                     resetWindowsRow
@@ -86,19 +84,6 @@ struct AppearanceSection: View {
     }
 
     // MARK: - Rows
-
-    private func dockRow(store: SettingsStore) -> some View {
-        Toggle(isOn: Binding(
-            get: { store.appPresenceMode == .both },
-            set: { store.appPresenceMode = $0 ? .both : .menuBar }
-        )) {
-            SettingsRowLabel(
-                title: "Show Dock icon",
-                subtitle: "When off, MeetAndNote lives in the menu bar only."
-            )
-        }
-        .toggleStyle(.switch)
-    }
 
     private func targetDisplayRow(store: SettingsStore) -> some View {
         VStack(alignment: .leading, spacing: 6) {

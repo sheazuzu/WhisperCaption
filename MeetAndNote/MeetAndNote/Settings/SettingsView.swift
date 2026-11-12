@@ -49,8 +49,6 @@ struct SettingsView: View {
         }
         // Deep-link: any caller can post `.selectSettingsCategory` with a
         // `SettingsCategoryID` payload to jump the sidebar to that page.
-        // Used by the About link to the Tip Jar and by the menu-bar
-        // "Tip Jar…" item.
         .onReceive(NotificationCenter.default.publisher(for: .selectSettingsCategory)) { note in
             guard let target = note.object as? SettingsCategoryID else { return }
             if !searchQuery.isEmpty { searchQuery = "" }

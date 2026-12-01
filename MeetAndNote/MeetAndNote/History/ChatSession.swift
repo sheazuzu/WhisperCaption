@@ -33,12 +33,37 @@ struct ChatSession: Codable, Identifiable, Sendable, Hashable {
     /// `images/` folder on disk and are loaded via `ChatImageStore`.
     var captions: [Caption]
 
-    init(id: String, createdAt: Date = Date(), title: String? = nil, captions: [Caption] = []) {
+    /// Chat-global diarization speaker map: `"<source>:<engineSpeakerIndex>"`
+    /// → global speaker index used by badges, colors and exports. Engines
+    /// number speakers independently per audio source (mic and system each
+    /// run their own diarization session), so the raw values collide across
+    /// sources; `CaptionStream` assigns the global ids and persists the
+    /// mapping here so resumed sessions keep numbering consistent.
+    /// nil for sessions saved before this field existed (rebuilt on load)
+    /// or when nobody was ever labelled.
+    var speakerMap: [String: Int]?
+
+    /// User-assigned display names for diarization speakers, keyed by the
+    /// chat-global speaker id ("0", "1", …). Missing/empty entry → the
+    /// default "Speaker N" label. nil for sessions saved before this
+    /// field existed.
+    var speakerNames: [String: String]?
+
+    init(
+        id: String,
+        createdAt: Date = Date(),
+        title: String? = nil,
+        captions: [Caption] = [],
+        speakerMap: [String: Int]? = nil,
+        speakerNames: [String: String]? = nil
+    ) {
         self.id = id
         self.createdAt = createdAt
         self.updatedAt = createdAt
         self.title = title
         self.captions = captions
+        self.speakerMap = speakerMap
+        self.speakerNames = speakerNames
     }
 
     /// `yyyy-MM-dd-HH-mm-ss` formatter, POSIX locale so it's stable

@@ -67,7 +67,17 @@ final class CaptionStream {
     private(set) var activeMicrophone = false
     private(set) var activeSystemAudio = false
     private(set) var activeEngine: TranscriptionEngineKind = .whisper
-    private(set) var state: State = .idle
+    private(set) var state: State = .idle {
+        didSet {
+            switch state {
+            case .running: Log.diagnostics.record(.captureStarted)
+            case .idle:
+                if case .stopping = oldValue { Log.diagnostics.record(.captureStopped) }
+            case .error: Log.diagnostics.record(.captureFailed, level: .error)
+            default: break
+            }
+        }
+    }
 
     var hasPendingSourceChanges: Bool {
         state.isRunning && (
@@ -103,8 +113,23 @@ final class CaptionStream {
     private var systemPump: Task<Void, Never>?
     private var micCaptionPump: Task<Void, Never>?
     private var systemCaptionPump: Task<Void, Never>?
+    /// Consume engine lifecycle events (reconnect-after-drop, speech
+    /// activity heartbeats) so the speaker namespace can be reset and
+    /// the boundary surfaced in the timeline, and so the silence task
+    /// can tell "engine busy decoding" apart from "speaker stopped".
+    private var micEventPump: Task<Void, Never>?
+    private var systemEventPump: Task<Void, Never>?
     private var elapsedTask: Task<Void, Never>?
     private var bubbleSilenceTask: Task<Void, Never>?
+
+    /// Last time an engine reported live speech on a source (via
+    /// `EngineEvent.speechActivity`). `checkBubbleSilence` treats this as
+    /// bubble activity: a slow local decode (Whisper medium can spend
+    /// 4–6 s between caption updates) must not be mistaken for the
+    /// speaker going silent. Cloud engines never report it — their
+    /// caption cadence is high enough that `lastUpdatedAt` alone is a
+    /// reliable signal.
+    private var lastSpeechActivity: [CaptionSource: Date] = [:]
     /// Polls each engine's `loadStateSnapshot()` every 500 ms while the
     /// stream is running. If an engine transitions to `.failed(_)` after
     /// `prepare()` has already succeeded (e.g. cloud WS keeps getting
@@ -114,32 +139,43 @@ final class CaptionStream {
     /// audio" forever.
     private var engineHealthTask: Task<Void, Never>?
 
-    /// Timestamp (seconds since boot via `CACurrentMediaTime`) of the last
-    /// system-audio sample whose RMS crossed `micDuckRMSThreshold`. Read
-    /// by the mic pump: while this timestamp is within
-    /// `micDuckHoldOff` of now AND the user has enabled the speakerphone
-    /// guard, mic samples are dropped instead of being fed to Whisper.
-    /// Default 0 means "system has never played anything loud yet".
-    private var lastSystemAudioTime: CFTimeInterval = 0
+    /// Speakerphone bleed guard state, shared with the off-main sample
+    /// pumps (see `SpeakerphoneGate` at the bottom of this file for the
+    /// mechanics). Thresholds preserved from the inline implementation:
+    /// RMS ≥ 0.01 (~ -40 dBFS, a quiet voice over VoIP; background hum
+    /// is typically < 0.001) counts as "actively playing", and the mic
+    /// stays muted for 250 ms after the last loud system sample — covers
+    /// the trailing tail of a word without clipping the user's reply.
+    private let speakerphoneGate = SpeakerphoneGate(
+        rmsThreshold: 0.01,
+        holdOffSeconds: 0.25
+    )
 
-    /// System-audio RMS at or above this level counts as "actively
-    /// playing". 0.01 corresponds to roughly -40 dBFS which is a quiet
-    /// voice over a VoIP call; below that we treat the system as silent
-    /// (background hum from the output device is typically < 0.001).
-    private let micDuckRMSThreshold: Float = 0.01
+    /// VU-meter peak accumulator shared with the off-main sample pumps.
+    /// The 10 Hz elapsed timer drains it and publishes into
+    /// `micLevel` / `systemLevel` — previously every PCM chunk wrote the
+    /// observable properties on the main actor (~100 writes/s), and now
+    /// the per-chunk path stays off the main thread entirely.
+    private let levelMeter = LevelMeter()
 
-    /// Seconds to keep the mic muted after the last loud system sample.
-    /// 250 ms covers the trailing tail of a word reverberating out of
-    /// the speaker without clipping the start of the user's reply.
-    private let micDuckHoldOff: CFTimeInterval = 0.25
+    /// How often the detached mic pump re-reads the speakerphone-guard
+    /// setting on the main actor. SettingsStore is @MainActor, so a
+    /// per-chunk read would reintroduce the hop this pump just shed;
+    /// 0.5 s keeps a mid-session toggle effectively live.
+    private static let speakerphoneGuardRefreshInterval: CFTimeInterval = 0.5
 
     /// Normaliser between engine output and `applyCaption`. Reset on stop.
     private let bubbleSplitter = BubbleSplitter()
 
+    /// Shared WhisperKit pipeline owner. The mic and system-audio
+    /// WhisperEngines (running AND preloaded) borrow from this pool so
+    /// only one copy of the model is resident — see `WhisperKitPool`.
+    private let whisperPool = WhisperKitPool()
+
     private var startedAt: Date?
 
     /// Image store for the currently-active session. Replaced whenever the
-    /// session id changes; screenshot bubbles write PNGs through this.
+    /// session id changes so deleting legacy image captions removes their PNGs.
     private var imageStore: ChatImageStore?
 
     // MARK: Whisper preload
@@ -207,8 +243,10 @@ final class CaptionStream {
         if !captureMic    { micLevel    = 0 }
         if !captureSystem { systemLevel = 0 }
         // Reset the speaker-bleed gate so the mic doesn't start muted
-        // based on a timestamp recorded during a previous Start cycle.
-        lastSystemAudioTime = 0
+        // based on a timestamp recorded during a previous Start cycle,
+        // and drop any meter peaks left over from the previous session.
+        speakerphoneGate.reset()
+        levelMeter.reset()
 
         // 1) Permissions
         state = .checkingPermissions
@@ -256,6 +294,7 @@ final class CaptionStream {
         let elKey = settingsStore?.elevenLabsAPIKey ?? ""
         let aaiKey = settingsStore?.assemblyAIAPIKey ?? ""
         let sxKey = settingsStore?.sonioxAPIKey ?? ""
+        let diarize = settingsStore?.diarizeSpeakers ?? false
 
         let modelFolder: URL? = settingsStore?.whisperModelFolderURL
         let tokenizerFolder: URL? = settingsStore?.whisperTokenizerFolderURL
@@ -297,16 +336,17 @@ final class CaptionStream {
                     vocabularyHint: hint,
                     modelFolder: folder,
                     tokenizerFolder: tokenizerFolder,
-                    settings: self.languages
+                    settings: self.languages,
+                    pool: self.whisperPool
                 )
             case .deepgram:
-                return DeepgramEngine(source: source, apiKey: dgKey, vocabularyHint: hint, settings: self.languages)
+                return DeepgramEngine(source: source, apiKey: dgKey, vocabularyHint: hint, diarize: diarize, settings: self.languages)
             case .elevenlabs:
-                return ElevenLabsEngine(source: source, apiKey: elKey, vocabularyHint: hint, settings: self.languages)
+                return ElevenLabsEngine(source: source, apiKey: elKey, vocabularyHint: hint, diarize: diarize, settings: self.languages)
             case .assemblyai:
                 return AssemblyAIEngine(source: source, apiKey: aaiKey, vocabularyHint: hint, settings: self.languages)
             case .soniox:
-                return SonioxEngine(source: source, apiKey: sxKey, vocabularyHint: hint, settings: self.languages)
+                return SonioxEngine(source: source, apiKey: sxKey, vocabularyHint: hint, diarize: diarize, settings: self.languages)
             }
         }
 
@@ -324,6 +364,18 @@ final class CaptionStream {
         // (e.g. Whisper without a model folder) we surface it here.
         if captureMic    && micEngine    == nil { state = .error("Could not initialise the chosen transcription engine. Check Settings → Speech Recognition."); return }
         if captureSystem && systemEngine == nil { state = .error("Could not initialise the chosen transcription engine. Check Settings → Speech Recognition."); return }
+
+        // Fresh engines = fresh server-side diarization sessions. If this
+        // chat already carries speaker labels for a source from a previous
+        // engine session, move that source onto a new numbering namespace
+        // and mark the boundary in the timeline so nobody assumes label
+        // continuity across the restart.
+        if micEngine != nil {
+            beginSpeakerEpoch(for: .microphone, notice: .transcriptionRestarted)
+        }
+        if systemEngine != nil {
+            beginSpeakerEpoch(for: .system, notice: .transcriptionRestarted)
+        }
 
         if adoptedPreload != nil {
             // Caller owns these now; preload pool is empty until stop().
@@ -426,6 +478,7 @@ final class CaptionStream {
         bubbleSilenceTask?.cancel()
         bubbleSilenceTask = nil
         bubbleSplitter.resetAll()
+        lastSpeechActivity.removeAll()
 
         micCapture?.stop()
         await systemCapture?.stop()
@@ -443,6 +496,11 @@ final class CaptionStream {
         micCaptionPump = nil
         systemCaptionPump = nil
 
+        await micEventPump?.value
+        await systemEventPump?.value
+        micEventPump = nil
+        systemEventPump = nil
+
         micCapture = nil
         systemCapture = nil
         micEngine = nil
@@ -453,6 +511,7 @@ final class CaptionStream {
         activeSystemAudio = false
         micLevel = 0
         systemLevel = 0
+        levelMeter.reset()
         state = .idle
         log.info("caption stream stopped")
 
@@ -471,12 +530,17 @@ final class CaptionStream {
             let newID = history.newSessionID(at: now)
             activeSession = ChatSession(id: newID, createdAt: now)
             captions.removeAll()
-            settingsStore?.activeChatID = newID
+            resetSpeakerRegistry()
+            // Persist the session BEFORE publishing the pointer — a kill
+            // in between leaves the previous (valid) pointer instead of a
+            // dangling one that would spawn a junk session next launch.
             history.save(activeSession)
+            settingsStore?.activeChatID = newID
             imageStore = history.imageStore(forSessionID: newID)
         } else {
             activeSession = ChatSession(id: ChatSession.idFormatter.string(from: now), createdAt: now)
             captions.removeAll()
+            resetSpeakerRegistry()
             imageStore = nil
         }
     }
@@ -489,6 +553,7 @@ final class CaptionStream {
         guard let history, let loaded = history.load(id: sessionID) else { return }
         activeSession = loaded
         captions = loaded.captions
+        loadSpeakerRegistry()
         settingsStore?.activeChatID = sessionID
         imageStore = history.imageStore(forSessionID: sessionID)
     }
@@ -513,100 +578,29 @@ final class CaptionStream {
         }
     }
 
-    /// Insert a screenshot bubble into the System column. PNG bytes are
-    /// written through `ChatImageStore`; the caption keeps the resulting
-    /// filename for re-loading from disk.
-    ///
-    /// Before inserting, any in-flight live bubble (mic or system) is
-    /// finalised at its current text. Without that step the live bubble
-    /// would carry a `startedAt` from the start of its phrase — earlier
-    /// than the screenshot's own `startedAt` — and the timeline sort in
-    /// the Main HUD would render the bubble ABOVE the screenshot.
-    /// Worse, subsequent interim updates for the same phrase would keep
-    /// extending that same bubble above the screenshot until the
-    /// splitter's `maxChars` finally cut it. Treating a screenshot as a
-    /// punctuation mark in the conversation gives a clean
-    /// "before / image / after" timeline.
-    func appendScreenshot(pngData: Data, label: String) {
-        finalizeLiveBubbles()
-
-        // Tell the running engines to drop their pending-audio buffer
-        // and reset the current phrase. Why: the cloud engines keep a
-        // rolling tail of un-committed audio (~60 s). If a network
-        // reconnect lands AFTER the screenshot, that buffer is replayed
-        // on the new socket and the server retranscribes it — the same
-        // words we just finalised reappear as fresh bubbles below the
-        // image. By cutting the buffer at the screenshot we treat the
-        // already-shown text as authoritative and let the engine start
-        // a clean phrase from this point. The mic engine gets the same
-        // treatment for symmetry (and because the user could conceivably
-        // be speaking while the screenshot is taken).
-        if let mic = micEngine {
-            Task { await mic.reset() }
-        }
-        if let sys = systemEngine {
-            Task { await sys.reset() }
-        }
-
-        var filename: String?
-        if let imageStore {
-            do {
-                filename = try imageStore.save(pngData: pngData)
-            } catch {
-                log.error("save screenshot failed: \(error.localizedDescription, privacy: .public)")
-            }
-        }
-        let cap = Caption(
-            source: .system,
-            text: label,
-            isFinal: true,
-            imageFilename: filename
-        )
-        captions.append(cap)
-        markDirty()
-    }
-
-    /// Close any in-flight live bubble for each audio source. Marks the
-    /// bubble final at its current text, then asks the splitter to
-    /// `finalize(source:)` — that bumps the splitter's `engineConsumed`
-    /// to the current length AND mints a fresh `ourId` +
-    /// `bubbleStartedAt`, so the next engine interim (even within the
-    /// same phrase) opens a NEW bubble showing only the new content
-    /// past the cutoff. Without this, a screenshot mid-phrase would
-    /// "duplicate" the pre-screenshot text into the next bubble.
-    private func finalizeLiveBubbles() {
-        let now = Date()
-        for source in [CaptionSource.microphone, CaptionSource.system] {
-            guard let live = bubbleSplitter.liveBubble(for: source) else { continue }
-            if let idx = captions.firstIndex(where: { $0.id == live.id }),
-               !captions[idx].isFinal {
-                captions[idx].isFinal = true
-                captions[idx].updatedAt = now
-            }
-            bubbleSplitter.finalize(source: source)
-        }
-    }
-
     /// In-place set the translation on a caption identified by `id`.
     /// Used by `CaptionTranslator` once an Apple Translation session
     /// returns. No-op if the caption is no longer in the active session
     /// (chat switched between enqueue and completion). Triggers
     /// autosave so the translation persists with the chat history.
     ///
-    /// `sourceText` is the bubble's text at the moment the translator
-    /// kicked off this request. While Apple Translation runs (an
-    /// `await` away) the bubble's text can change underneath us —
-    /// engine emits more partials, BubbleSplitter cuts and shortens
-    /// the head, etc. When that happens the returned translation
-    /// reflects the OLD source text and is now misaligned with what
-    /// the user sees. Drop it; CaptionTranslator will pick the bubble
-    /// up again on its next poll, with the new source text.
-    func setTranslation(_ text: String, sourceText: String, language: Language, forCaptionID id: UUID) {
-        guard let idx = captions.firstIndex(where: { $0.id == id }) else { return }
-        guard captions[idx].text == sourceText else { return }
+    /// Accept an unchanged prefix while speech continues, but reject results
+    /// invalidated by recognition corrections or bubble splitting. Keep the
+    /// covered source so even a finalized bubble can request its missing tail.
+    @discardableResult
+    func setTranslation(_ text: String, sourceText: String, language: Language, forCaptionID id: UUID) -> Bool {
+        guard let idx = captions.firstIndex(where: { $0.id == id }) else { return false }
+        guard !sourceText.isEmpty, captions[idx].text.hasPrefix(sourceText) else { return false }
+        if captions[idx].translationLanguage == language,
+           let previous = captions[idx].translatedSourceText,
+           previous != sourceText, previous.hasPrefix(sourceText) {
+            return false
+        }
         captions[idx].translation = text
         captions[idx].translationLanguage = language
+        captions[idx].translatedSourceText = sourceText
         markDirty()
+        return true
     }
 
     /// Clears the translation fields on a caption. Used by the Main HUD
@@ -619,6 +613,7 @@ final class CaptionStream {
         guard let idx = captions.firstIndex(where: { $0.id == id }) else { return }
         captions[idx].translation = nil
         captions[idx].translationLanguage = nil
+        captions[idx].translatedSourceText = nil
         markDirty()
     }
 
@@ -650,6 +645,12 @@ final class CaptionStream {
     // MARK: - History bridge
 
     private var autosaveTask: Task<Void, Never>?
+    /// Hard-deadline companion to `autosaveTask`, armed when the first
+    /// unsaved change lands and cancelled by the next `flushNow()`.
+    private var autosaveDeadlineTask: Task<Void, Never>?
+    /// Timestamp of the first still-unsaved change in the current dirty
+    /// window; nil while everything is flushed.
+    private var dirtySince: Date?
     private var willTerminateObserver: NSObjectProtocol?
 
     /// Pending interval between the last caption change and the disk
@@ -657,6 +658,12 @@ final class CaptionStream {
     /// `small` model — 1.5 s lets a phrase finalize before the file is
     /// rewritten without losing a long pause halfway through.
     private let autosaveDebounce: TimeInterval = 1.5
+
+    /// Longest a change may sit unsaved. Continuous speech keeps emitting
+    /// updates less than `autosaveDebounce` apart, which resets the idle
+    /// timer on every change; without this deadline a whole meeting could
+    /// stay un-flushed until a pause, and a crash would lose all of it.
+    private let autosaveMaxDelay: TimeInterval = 10
 
     /// Restores the previously-active chat (if any) and registers a
     /// terminate observer so the in-flight session lands on disk when
@@ -670,17 +677,37 @@ final class CaptionStream {
            let session = history.load(id: prior) {
             activeSession = session
             captions = session.captions
+            loadSpeakerRegistry()
+            imageStore = history.imageStore(forSessionID: session.id)
+        } else if let latest = history.index.first,
+                  let session = history.load(id: latest.id) {
+            // Dangling pointer: the previous run updated the pointer but
+            // died before the session reached disk (e.g. Xcode Stop in the
+            // microseconds between the two steps, or the pointer moving to
+            // a session in a fixture directory). Resume the most recent
+            // REAL session instead of minting yet another empty one —
+            // otherwise every crash-cycle leaks a junk session into the
+            // picker.
+            activeSession = session
+            captions = session.captions
+            loadSpeakerRegistry()
+            settingsStore?.activeChatID = session.id
             imageStore = history.imageStore(forSessionID: session.id)
         } else {
-            // No prior id or it points at a deleted file — open a fresh
-            // session and write it through so the picker has something
-            // to show on first launch.
+            // No prior id, it points at a deleted file, AND the history is
+            // empty — genuinely first run. Open a fresh session and write
+            // it through so the picker has something to show.
+            //
+            // Order matters: the session hits disk BEFORE the pointer is
+            // published, so a kill in between leaves the old (still valid)
+            // pointer rather than a dangling one.
             let now = Date()
             let newID = history.newSessionID(at: now)
             activeSession = ChatSession(id: newID, createdAt: now)
             captions.removeAll()
-            settingsStore?.activeChatID = newID
+            resetSpeakerRegistry()
             history.save(activeSession)
+            settingsStore?.activeChatID = newID
             imageStore = history.imageStore(forSessionID: newID)
         }
 
@@ -697,28 +724,45 @@ final class CaptionStream {
 
     /// Schedule a debounced disk write. Multiple calls inside the
     /// debounce window coalesce into a single save — protects the SSD
-    /// from one write per Whisper tick during a long monologue.
+    /// from one write per Whisper tick during a long monologue. A
+    /// separate deadline task guarantees a flush at most
+    /// `autosaveMaxDelay` after the FIRST unsaved change, because the
+    /// debounce timer alone is reset by every interim update.
     private func markDirty() {
         guard history != nil else { return }
+        if dirtySince == nil {
+            dirtySince = Date()
+            let deadline = autosaveMaxDelay
+            autosaveDeadlineTask = Task { [weak self] in
+                try? await Task.sleep(nanoseconds: UInt64(deadline * 1_000_000_000))
+                guard !Task.isCancelled else { return }
+                await MainActor.run { self?.flushNow() }
+            }
+        }
         autosaveTask?.cancel()
+        let debounce = autosaveDebounce
         autosaveTask = Task { [weak self] in
-            let nanos = UInt64((self?.autosaveDebounce ?? 1.5) * 1_000_000_000)
-            try? await Task.sleep(nanoseconds: nanos)
+            try? await Task.sleep(nanoseconds: UInt64(debounce * 1_000_000_000))
             guard !Task.isCancelled else { return }
             await MainActor.run { self?.flushNow() }
         }
     }
 
-    /// Synchronous flush — used by `newSession()`, `activate(_:)`, and
+    /// Synchronous flush — used by `newSession()`, `activate(_:)`, the
+    /// autosave debounce/deadline tasks, and
     /// `NSApplication.willTerminateNotification`. Cancels any pending
-    /// debounce since this call already wrote the latest state.
+    /// timers since this call already wrote the latest state.
     func flushNow() {
         guard let history else { return }
         activeSession.captions = captions
+        activeSession.speakerMap = speakerMap.isEmpty ? nil : speakerMap
         activeSession.updatedAt = Date()
         history.save(activeSession)
         autosaveTask?.cancel()
         autosaveTask = nil
+        autosaveDeadlineTask?.cancel()
+        autosaveDeadlineTask = nil
+        dirtySince = nil
     }
 
     // MARK: - Pumps
@@ -730,15 +774,37 @@ final class CaptionStream {
         systemEngine: (any TranscriptionEngine)?
     ) {
         if let mic, let micEngine {
-            micPump = Task {
+            // The sample pumps run DETACHED from the main actor. When they
+            // were plain `Task { … }` they inherited CaptionStream's
+            // MainActor isolation, so every PCM chunk (~100/s on system
+            // audio) hopped onto the main thread before reaching the
+            // engine; any main-thread stall (SwiftUI layout, a history
+            // autosave) backed the unbounded capture stream up and caption
+            // latency grew for the rest of the meeting. Engine ingest is
+            // an actor hop and needs no main thread — the only main-actor
+            // work left in the loop is the rare error path and a ~2 Hz
+            // settings re-read.
+            let meter = levelMeter
+            let gate = speakerphoneGate
+            let settingsRefreshInterval = Self.speakerphoneGuardRefreshInterval
+            micPump = Task.detached(priority: .userInitiated) { [weak self] in
+                var suppressEnabled = await self?.speakerphoneGuardEnabled() ?? true
+                var nextSettingsRefresh = CACurrentMediaTime() + settingsRefreshInterval
                 for await event in mic.events {
                     switch event {
                     case .samples(let s, let rms):
-                        // Always update the VU meter so the user can
+                        // Always record the VU peak so the user can
                         // see the mic is physically listening — even
                         // when samples are about to be dropped by the
-                        // speakerphone guard below.
-                        self.updateMicLevel(rms)
+                        // speakerphone guard below. (Published on the
+                        // main actor by the 10 Hz level timer, not per
+                        // chunk.)
+                        meter.record(rms, for: .microphone)
+
+                        if CACurrentMediaTime() >= nextSettingsRefresh {
+                            nextSettingsRefresh += settingsRefreshInterval
+                            suppressEnabled = await self?.speakerphoneGuardEnabled() ?? true
+                        }
 
                         // Speakerphone bleed guard. If the user is on
                         // the loudspeaker, the system-audio tap just
@@ -746,20 +812,30 @@ final class CaptionStream {
                         // samples to Whisper, the same sentence would
                         // be transcribed twice (once from the real
                         // system tap, once from the mic picking up the
-                        // speaker). While `lastSystemAudioTime` is
-                        // within `micDuckHoldOff` of now, skip the
-                        // ingest. Harmless with headphones because the
-                        // mic never catches speaker output and the
-                        // system tap RMS crossings alone don't correlate
-                        // with speech leaking into the mic — but the
-                        // conservative behaviour there is "mic pauses
-                        // briefly during loud system audio" which the
-                        // user can disable in Settings → Privacy.
-                        if self.shouldSuppressMicSample() { continue }
+                        // speaker). While the gate's last-loud-sample
+                        // timestamp is within its hold-off window of
+                        // now, skip the ingest. Harmless with headphones
+                        // because the mic never catches speaker output
+                        // and the system tap RMS crossings alone don't
+                        // correlate with speech leaking into the mic —
+                        // but the conservative behaviour there is "mic
+                        // pauses briefly during loud system audio" which
+                        // the user can disable in Settings → Privacy.
+                        //
+                        // We feed equivalent SILENCE rather than dropping
+                        // the chunk: a hole in the stream splices two
+                        // unrelated moments together and the engine reads
+                        // the seam as a word. Silence keeps the phrase
+                        // timeline continuous and registers as the pause
+                        // it actually was.
+                        if gate.shouldSuppressMic(enabled: suppressEnabled) {
+                            await micEngine.ingest([Float](repeating: 0, count: s.count))
+                            continue
+                        }
 
                         await micEngine.ingest(s)
                     case .error(let e):
-                        self.flagError("Microphone error: \(e)")
+                        await self?.flagError("Microphone error: \(e)")
                         return
                     }
                 }
@@ -774,24 +850,30 @@ final class CaptionStream {
                     }
                 }
             }
+            micEventPump = Task { [weak self] in
+                for await event in micEngine.events {
+                    guard let self else { return }
+                    self.handleEngineEvent(event, source: .microphone)
+                }
+            }
         }
         if let system, let systemEngine {
-            systemPump = Task {
+            let meter = levelMeter
+            let gate = speakerphoneGate
+            systemPump = Task.detached(priority: .userInitiated) { [weak self] in
                 for await event in system.events {
                     switch event {
                     case .samples(let s, let rms):
-                        self.updateSystemLevel(rms)
+                        meter.record(rms, for: .system)
                         // Mark the system as "actively playing" so the mic
-                        // pump drops its concurrent samples. We stamp with
+                        // pump drops its concurrent samples. The gate stamps
                         // CACurrentMediaTime (monotonic, not affected by
-                        // wall-clock jumps) and let the mic side decide
+                        // wall-clock jumps) and lets the mic side decide
                         // the hold-off window.
-                        if rms >= self.micDuckRMSThreshold {
-                            self.lastSystemAudioTime = CACurrentMediaTime()
-                        }
+                        gate.noteSystemActivity(rms: rms)
                         await systemEngine.ingest(s)
                     case .error(let e):
-                        self.flagError("System audio error: \(e)")
+                        await self?.flagError("System audio error: \(e)")
                         return
                     }
                 }
@@ -806,21 +888,24 @@ final class CaptionStream {
                     }
                 }
             }
+            systemEventPump = Task { [weak self] in
+                for await event in systemEngine.events {
+                    guard let self else { return }
+                    self.handleEngineEvent(event, source: .system)
+                }
+            }
         }
 
         startBubbleSilenceTask()
     }
 
-    /// True when the mic pump should drop its current sample instead of
-    /// forwarding to Whisper. Returns false when the user has disabled
-    /// the speakerphone guard or when system audio hasn't been loud
-    /// recently. Reads `CACurrentMediaTime` once per sample — cheap
-    /// enough to call on every tap buffer (~43 Hz at 48 kHz, 1024-frame
-    /// buffers).
-    private func shouldSuppressMicSample() -> Bool {
-        guard settingsStore?.suppressMicWhileSystemPlays ?? true else { return false }
-        guard lastSystemAudioTime > 0 else { return false }
-        return (CACurrentMediaTime() - lastSystemAudioTime) < micDuckHoldOff
+    /// Main-actor read of the speakerphone-guard toggle, called by the
+    /// detached mic pump at a low cadence (~2 Hz) so a mid-session
+    /// Settings change still applies. SettingsStore is @MainActor, so
+    /// the pump can't read the toggle per chunk without reintroducing
+    /// the main-thread hop this refactor just removed.
+    func speakerphoneGuardEnabled() -> Bool {
+        settingsStore?.suppressMicWhileSystemPlays ?? true
     }
 
     private func currentSplitterConfig() -> BubbleSplitter.Config {
@@ -834,13 +919,28 @@ final class CaptionStream {
     /// `bubbleSilenceBreakSec` of inactivity. Picks up the slack when an
     /// engine doesn't emit a final fast enough on its own (Whisper waiting
     /// on internal silence detect, ElevenLabs sitting on a long-running
-    /// utterance, etc.). Polls once a second — coarse enough to be cheap,
-    /// fine enough that the perceived delay is bounded.
+    /// utterance, etc.).
+    ///
+    /// "Inactivity" means no caption updates AND no engine-reported
+    /// speech — see `bubbleShouldClose` and `lastSpeechActivity`.
+    ///
+    /// Polls four times a second. At the old 1 Hz the worst case was
+    /// timeout + 1 s, so a finished sentence could sit open for 3 s with
+    /// the default 2 s timeout; the work per tick is two dictionary
+    /// lookups, so the finer cadence is free.
+    private static let bubbleSilencePollInterval: UInt64 = 250_000_000
+
+    /// Inactivity window applied when the bubble already ends on a
+    /// sentence terminator AND the engine called its utterance done.
+    /// There is nothing left to wait for in that case — the full timeout
+    /// exists for engines that pause mid-sentence.
+    private static let sentenceCompleteBreakSec: TimeInterval = 0.8
+
     private func startBubbleSilenceTask() {
         bubbleSilenceTask?.cancel()
         bubbleSilenceTask = Task { [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                try? await Task.sleep(nanoseconds: Self.bubbleSilencePollInterval)
                 if Task.isCancelled { return }
                 guard let self else { return }
                 self.checkBubbleSilence()
@@ -854,11 +954,19 @@ final class CaptionStream {
 
         for source in [CaptionSource.microphone, CaptionSource.system] {
             guard let live = bubbleSplitter.liveBubble(for: source) else { continue }
-            guard now.timeIntervalSince(live.lastUpdatedAt) >= threshold else { continue }
+            guard Self.bubbleShouldClose(
+                lastUpdatedAt: live.lastUpdatedAt,
+                lastSpeechActivity: lastSpeechActivity[source],
+                sentenceComplete: live.sentenceComplete,
+                threshold: threshold,
+                now: now
+            ) else { continue }
             // Find the live bubble in the array and mark it final. Engine
             // will keep emitting partials under its own id; the splitter
             // forgets the live id so subsequent emits land in a fresh bubble.
-            if let idx = captions.firstIndex(where: { $0.id == live.id }), !captions[idx].isFinal {
+            // Searched from the back: the open bubble is the newest one,
+            // and a long meeting's array is scanned on every tick.
+            if let idx = captions.lastIndex(where: { $0.id == live.id }), !captions[idx].isFinal {
                 captions[idx].isFinal = true
                 captions[idx].updatedAt = now
                 bubbleSplitter.finalize(source: source)
@@ -867,25 +975,50 @@ final class CaptionStream {
         }
     }
 
-    private func applyCaption(_ caption: Caption) {
-        if let idx = captions.firstIndex(where: { $0.id == caption.id }) {
+    /// Pure decision core of `checkBubbleSilence`, split out so the
+    /// "speech activity holds the bubble open" rule is unit-testable
+    /// without the poll task or a live splitter.
+    ///
+    /// A bubble closes after `threshold` (shorter when the sentence is
+    /// already complete) of NO caption updates AND no engine-reported
+    /// speech. A stale `lastUpdatedAt` with fresh speech activity means
+    /// the engine is merely busy decoding — Whisper medium sits inside
+    /// one `transcribe()` for seconds — and the bubble must stay open,
+    /// otherwise every slow decode splits the speaker's sentence across
+    /// bubbles.
+    static func bubbleShouldClose(
+        lastUpdatedAt: Date,
+        lastSpeechActivity: Date?,
+        sentenceComplete: Bool,
+        threshold: TimeInterval,
+        now: Date
+    ) -> Bool {
+        let lastActivity = max(lastUpdatedAt, lastSpeechActivity ?? .distantPast)
+        let effective = sentenceComplete
+            ? min(threshold, Self.sentenceCompleteBreakSec)
+            : threshold
+        return now.timeIntervalSince(lastActivity) >= effective
+    }
+
+    func applyCaption(_ caption: Caption) {
+        var caption = caption
+        // Engine speaker indices are per-source; canonicalise onto the
+        // chat-global numbering so badge labels/colors are unique per
+        // person across the whole chat.
+        caption.speaker = canonicalSpeakerIndex(for: caption)
+        // Searched from the back: interim updates almost always target the
+        // newest bubble, and this runs on every engine emit — a forward
+        // scan grows linearly with the length of the meeting.
+        if let idx = captions.lastIndex(where: { $0.id == caption.id }) {
             var merged = caption
-            // Carry-forward translation ONLY for ongoing (non-final)
-            // interim updates. Without that, every interim wipes the
-            // translation to nil and the CC HUD strobes between
-            // translated / untranslated state. Final captions DON'T
-            // carry forward: when the splitter cuts, the head bubble's
-            // text shrinks but its previously-translated long version
-            // would otherwise survive, leaving a short English bubble
-            // with a much longer mismatched Russian translation. By
-            // clearing the translation on the final emit we let
-            // `CaptionTranslator` re-translate against the
-            // authoritative final text.
-            if !merged.isFinal,
-               merged.translation == nil,
-               captions[idx].translation != nil {
-                merged.translation         = captions[idx].translation
-                merged.translationLanguage = captions[idx].translationLanguage
+            let previous = captions[idx]
+            if merged.translation == nil,
+               merged.language == previous.language,
+               let coveredText = previous.translatedSourceText,
+               merged.text.hasPrefix(coveredText) {
+                merged.translation = previous.translation
+                merged.translationLanguage = previous.translationLanguage
+                merged.translatedSourceText = coveredText
             }
             captions[idx] = merged
         } else {
@@ -894,22 +1027,152 @@ final class CaptionStream {
         markDirty()
     }
 
-    /// Peak-hold update: if a louder sample arrives, jump to it; otherwise
-    /// the level decays in `decayLevels()` below. Decoupling decay from
-    /// ingest lets the meter look smooth even between bursts.
-    private func updateMicLevel(_ rms: Float) {
-        if rms > micLevel { micLevel = rms }
+    // MARK: - Speaker registry
+
+    /// Chat-global diarization speaker registry: `"<source>:<offset index>"`
+    /// → global speaker index. Each audio source runs its own engine (and
+    /// its own diarization session), so raw indices collide across sources
+    /// — "speaker 0" on the microphone and "speaker 0" on system audio are
+    /// different people. This map gives every distinct (source, voice)
+    /// pair a unique chat-global id so badges, colors and exports identify
+    /// a person unambiguously. Persisted on the ChatSession.
+    private var speakerMap: [String: Int] = [:]
+    private var nextGlobalSpeakerIndex = 0
+
+    /// Per-source engine-session counter. Every new engine session
+    /// (network reconnect, Stop→Start, app relaunch on a labelled chat)
+    /// restarts server-side diarization from scratch, so its raw indices
+    /// can't be linked to the previous session's voices. The counter
+    /// offsets raw indices into a fresh key range per session — see
+    /// `speakerKeyStride`.
+    private var speakerEpoch: [CaptionSource: Int] = [:]
+
+    /// Key-range stride per speaker epoch. Soniox documents up to 15
+    /// speakers per session; Deepgram/ElevenLabs are similar in practice.
+    /// 32 leaves comfortable headroom so epoch ranges never overlap.
+    private static let speakerKeyStride = 32
+
+    /// Maps an engine's per-source speaker index onto the chat-global
+    /// index. First sight assigns the next free global id; the mapping is
+    /// stable for the rest of the session. nil passes through untouched.
+    private func canonicalSpeakerIndex(for caption: Caption) -> Int? {
+        guard let raw = caption.speaker else { return nil }
+        let epoch = speakerEpoch[caption.source] ?? 0
+        let offsetRaw = raw + Self.speakerKeyStride * epoch
+        let key = "\(caption.source.rawValue):\(offsetRaw)"
+        if let known = speakerMap[key] { return known }
+        let assigned = nextGlobalSpeakerIndex
+        nextGlobalSpeakerIndex += 1
+        speakerMap[key] = assigned
+        return assigned
     }
 
-    private func updateSystemLevel(_ rms: Float) {
-        if rms > systemLevel { systemLevel = rms }
+    /// Moves a source onto a fresh speaker-numbering namespace and marks
+    /// the boundary in the timeline. Called when a new engine session
+    /// starts for a source that already carries speaker labels (network
+    /// reconnect via `.streamResumed`, or a Stop→Start cycle): the
+    /// engine's diarization restarts from scratch, so its raw indices
+    /// cannot be linked to the previous session's people. No-op when the
+    /// source has no labels yet — nothing to disclaim, and the fresh
+    /// session's numbering starts on a clean slate anyway.
+    private func beginSpeakerEpoch(for source: CaptionSource, notice: Caption.Notice) {
+        guard speakerMap.keys.contains(where: { $0.hasPrefix("\(source.rawValue):") }) else { return }
+        speakerEpoch[source, default: 0] += 1
+        // Close any open bubble — the reconnect boundary is also a
+        // natural speech boundary.
+        bubbleSplitter.finalize(source: source)
+        applyCaption(Caption(source: source, text: "", notice: notice))
+        log.info("speaker labels reset for \(source.rawValue, privacy: .public) — new diarization session")
     }
 
+    /// Engine lifecycle events, dispatched from the per-source event
+    /// pumps. Internal so the wiring is directly testable.
+    func handleEngineEvent(_ event: EngineEvent, source: CaptionSource) {
+        switch event {
+        case .streamResumed:
+            beginSpeakerEpoch(for: source, notice: .streamResumed)
+        case .speechActivity:
+            lastSpeechActivity[source] = Date()
+        }
+    }
+
+    /// All chat-global speaker ids that have appeared in this session,
+    /// sorted ascending. Drives the "rename speakers" UI.
+    var knownSpeakerIDs: [Int] {
+        Array(Set(speakerMap.values)).sorted()
+    }
+
+    /// Display name for a chat-global speaker id, honouring user-assigned
+    /// names from the active session; falls back to "Speaker N".
+    func speakerDisplayName(_ speakerID: Int) -> String {
+        Caption.speakerLabel(id: speakerID, names: activeSession.speakerNames)
+            ?? "Speaker \(speakerID + 1)"
+    }
+
+    /// Sets a user-facing display name for a chat-global speaker id —
+    /// applied retroactively to every bubble, copy, export and meeting
+    /// minutes of this chat. Empty/whitespace removes the custom name
+    /// (falls back to the default "Speaker N" label).
+    func renameSpeaker(_ speakerID: Int, to rawName: String?) {
+        let name = rawName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if name.isEmpty {
+            activeSession.speakerNames?["\(speakerID)"] = nil
+            if activeSession.speakerNames?.isEmpty == true {
+                activeSession.speakerNames = nil
+            }
+        } else {
+            if activeSession.speakerNames == nil {
+                activeSession.speakerNames = [:]
+            }
+            activeSession.speakerNames?["\(speakerID)"] = name
+        }
+        markDirty()
+    }
+
+    /// Rebuilds the speaker registry after a session was loaded from disk.
+    /// Sessions saved by newer builds carry their map verbatim. Legacy
+    /// sessions (no map) stored the raw per-source indices on captions —
+    /// those are renumbered chat-globally in first-spoken order and the
+    /// in-memory captions rewritten so the whole timeline is consistent;
+    /// the next flush persists the normalized values together with the
+    /// new map.
+    private func loadSpeakerRegistry() {
+        if let stored = activeSession.speakerMap, !stored.isEmpty {
+            speakerMap = stored
+            nextGlobalSpeakerIndex = (stored.values.max() ?? -1) + 1
+            return
+        }
+
+        let (renumbered, rebuilt) = Caption.renumberSpeakers(captions)
+        captions = renumbered
+        speakerMap = rebuilt
+        // Global ids are assigned densely 0..<count, so the next free id
+        // is simply the number of distinct voices seen so far.
+        nextGlobalSpeakerIndex = rebuilt.count
+        if !rebuilt.isEmpty {
+            // Persist the normalized numbering (and the map) so the next
+            // load doesn't have to rebuild it.
+            markDirty()
+        }
+    }
+
+    /// Clears the registry for a brand-new chat.
+    private func resetSpeakerRegistry() {
+        speakerMap = [:]
+        nextGlobalSpeakerIndex = 0
+    }
+
+    /// Peak-hold + decay, driven at 10 Hz by the elapsed timer. The peaks
+    /// the detached pumps accumulated since the last tick are folded in
+    /// here — the same "jump to the loudest recent sample, then decay
+    /// back" behaviour the per-chunk updateMicLevel/updateSystemLevel
+    /// provided, minus the ~100 Hz observable writes on the main actor.
     private func decayLevels() {
+        let peaks = levelMeter.drainPeaks()
         // Decays roughly from 1.0 → 0 over ~1 s when no new audio arrives.
         let factor: Float = 0.85
-        micLevel *= factor
-        systemLevel *= factor
+        micLevel = max(micLevel * factor, peaks.mic)
+        systemLevel = max(systemLevel * factor, peaks.system)
         if micLevel < 0.0001 { micLevel = 0 }
         if systemLevel < 0.0001 { systemLevel = 0 }
     }
@@ -980,10 +1243,13 @@ final class CaptionStream {
         systemPump?.cancel()
         micCaptionPump?.cancel()
         systemCaptionPump?.cancel()
+        micEventPump?.cancel()
+        systemEventPump?.cancel()
         activeMicrophone = false
         activeSystemAudio = false
         micLevel = 0
         systemLevel = 0
+        levelMeter.reset()
         startedAt = nil
         bubbleSilenceTask?.cancel()
         bubbleSilenceTask = nil
@@ -1004,6 +1270,10 @@ final class CaptionStream {
         systemPump = nil
         micCaptionPump = nil
         systemCaptionPump = nil
+        await micEventPump?.value
+        await systemEventPump?.value
+        micEventPump = nil
+        systemEventPump = nil
         micEngine = nil
         systemEngine = nil
         micLevel = 0
@@ -1098,7 +1368,8 @@ final class CaptionStream {
             vocabularyHint: hint,
             modelFolder: folder,
             tokenizerFolder: tokenizerFolder,
-            settings: languages
+            settings: languages,
+            pool: whisperPool
         ) : nil
         let system: WhisperEngine? = willCaptureSystem ? WhisperEngine(
             source: .system,
@@ -1106,7 +1377,8 @@ final class CaptionStream {
             vocabularyHint: hint,
             modelFolder: folder,
             tokenizerFolder: tokenizerFolder,
-            settings: languages
+            settings: languages,
+            pool: whisperPool
         ) : nil
 
         preloadedMicEngine = mic
@@ -1161,5 +1433,93 @@ final class CaptionStream {
                 self?.observeEngineSettingChanges()
             }
         }
+    }
+}
+
+// MARK: - Off-main audio plumbing
+
+/// Lock-guarded VU-meter peak accumulator. The detached sample pumps
+/// (writers — one call per PCM chunk, up to ~100 Hz on system audio)
+/// record per-chunk RMS peaks; the main actor's 10 Hz elapsed timer
+/// drains them into the observable `micLevel` / `systemLevel`
+/// properties. Keeping this state off the @MainActor `CaptionStream` is
+/// what lets the PCM path skip the main thread entirely.
+private nonisolated final class LevelMeter: @unchecked Sendable {
+
+    private let lock = NSLock()
+    private var micPeak: Float = 0
+    private var systemPeak: Float = 0
+
+    func record(_ rms: Float, for source: CaptionSource) {
+        guard rms.isFinite, rms > 0 else { return }
+        lock.lock()
+        switch source {
+        case .microphone: if rms > micPeak { micPeak = rms }
+        case .system:     if rms > systemPeak { systemPeak = rms }
+        }
+        lock.unlock()
+    }
+
+    /// Returns the peaks accumulated since the last drain and resets them.
+    func drainPeaks() -> (mic: Float, system: Float) {
+        lock.lock()
+        defer { lock.unlock() }
+        let peaks = (micPeak, systemPeak)
+        micPeak = 0
+        systemPeak = 0
+        return peaks
+    }
+
+    func reset() {
+        lock.lock()
+        micPeak = 0
+        systemPeak = 0
+        lock.unlock()
+    }
+}
+
+/// Speakerphone bleed guard shared between the two detached sample
+/// pumps: the system pump stamps the time of the last loud sample, the
+/// mic pump decides whether to drop its current chunk. The full
+/// rationale lives in the mic pump's comment; the thresholds are chosen
+/// by `CaptionStream` at construction.
+private nonisolated final class SpeakerphoneGate: @unchecked Sendable {
+
+    private let lock = NSLock()
+    private var lastSystemAudioTime: CFTimeInterval = 0
+    private let rmsThreshold: Float
+    private let holdOffSeconds: CFTimeInterval
+
+    init(rmsThreshold: Float, holdOffSeconds: CFTimeInterval) {
+        self.rmsThreshold = rmsThreshold
+        self.holdOffSeconds = holdOffSeconds
+    }
+
+    /// Called by the system pump with each chunk's RMS. Below the
+    /// threshold the system counts as silent (background hum from the
+    /// output device is typically < 0.001) and the timestamp is left
+    /// untouched so it can age out.
+    func noteSystemActivity(rms: Float) {
+        guard rms >= rmsThreshold else { return }
+        lock.lock()
+        lastSystemAudioTime = CACurrentMediaTime()
+        lock.unlock()
+    }
+
+    /// Called by the mic pump per chunk. `CACurrentMediaTime` is
+    /// monotonic (unaffected by wall-clock jumps), so the hold-off
+    /// window can't be distorted by an NTP step mid-meeting.
+    func shouldSuppressMic(enabled: Bool) -> Bool {
+        guard enabled else { return false }
+        lock.lock()
+        defer { lock.unlock() }
+        guard lastSystemAudioTime > 0 else { return false }
+        return (CACurrentMediaTime() - lastSystemAudioTime) < holdOffSeconds
+    }
+
+    func reset() {
+        lock.lock()
+        lastSystemAudioTime = 0
+        lock.unlock()
     }
 }

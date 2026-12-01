@@ -1,4 +1,5 @@
 import Foundation
+import SwiftUI
 
 /// Models for live captions. A `Caption` is a single bubble in the UI: text +
 /// source (mic / system) + detected language + finality. Streaming updates
@@ -199,6 +200,16 @@ nonisolated struct Caption: Codable, Sendable, Identifiable, Hashable {
     var updatedAt: Date
     /// File name (no path) under the session's images/ folder. Loading happens through ChatImageStore.
     var imageFilename: String?
+    /// Diarization speaker index (0-based) reported by the engine when
+    /// speaker identification is enabled (Deepgram / ElevenLabs / Soniox).
+    /// nil = diarization off, engine doesn't support it, or the label
+    /// isn't known for this bubble yet.
+    var speaker: Int?
+    /// Non-speech system notice rendered as a centered divider row in
+    /// the feed (e.g. a stream-resumed marker) instead of a chat bubble.
+    /// Notice captions carry empty `text`; they never reach the minutes
+    /// pipeline and are excluded from the CC HUD.
+    var notice: Notice?
 
     /// Translated text in `translationLanguage`, or nil if not translated.
     /// Populated by `CaptionTranslator` when Translation mode is on. We
@@ -210,6 +221,8 @@ nonisolated struct Caption: Codable, Sendable, Identifiable, Hashable {
     /// the translator re-translate without losing the previous result
     /// until the new one lands.
     var translationLanguage: Language?
+    /// Original text covered by the displayed translation; may be a live prefix.
+    var translatedSourceText: String?
 
     init(
         id: UUID = UUID(),
@@ -220,6 +233,8 @@ nonisolated struct Caption: Codable, Sendable, Identifiable, Hashable {
         startedAt: Date = Date(),
         updatedAt: Date = Date(),
         imageFilename: String? = nil,
+        speaker: Int? = nil,
+        notice: Notice? = nil,
         translation: String? = nil,
         translationLanguage: Language? = nil
     ) {
@@ -231,15 +246,18 @@ nonisolated struct Caption: Codable, Sendable, Identifiable, Hashable {
         self.startedAt = startedAt
         self.updatedAt = updatedAt
         self.imageFilename = imageFilename
+        self.speaker = speaker
+        self.notice = notice
         self.translation = translation
         self.translationLanguage = translationLanguage
+        self.translatedSourceText = translation == nil ? nil : text
     }
 
     // Codable: `imageFilename` is plain text, included in JSON.
     private enum CodingKeys: String, CodingKey {
         case id, source, text, language, isFinal, startedAt, updatedAt
-        case imageFilename
-        case translation, translationLanguage
+        case imageFilename, speaker, notice
+        case translation, translationLanguage, translatedSourceText
     }
 
     init(from decoder: Decoder) throws {
@@ -252,9 +270,12 @@ nonisolated struct Caption: Codable, Sendable, Identifiable, Hashable {
         self.startedAt = try c.decode(Date.self,        forKey: .startedAt)
         self.updatedAt = try c.decode(Date.self,        forKey: .updatedAt)
         self.imageFilename = try c.decodeIfPresent(String.self, forKey: .imageFilename)
-        // decodeIfPresent so old chat JSONs (no translation fields) still load.
+        // decodeIfPresent so old chat JSONs (no translation/speaker/notice fields) still load.
+        self.speaker = try c.decodeIfPresent(Int.self, forKey: .speaker)
+        self.notice = try c.decodeIfPresent(Notice.self, forKey: .notice)
         self.translation         = try c.decodeIfPresent(String.self,   forKey: .translation)
         self.translationLanguage = try c.decodeIfPresent(Language.self, forKey: .translationLanguage)
+        self.translatedSourceText = try c.decodeIfPresent(String.self, forKey: .translatedSourceText)
     }
 
     func encode(to encoder: Encoder) throws {
@@ -267,7 +288,92 @@ nonisolated struct Caption: Codable, Sendable, Identifiable, Hashable {
         try c.encode(startedAt,         forKey: .startedAt)
         try c.encode(updatedAt,         forKey: .updatedAt)
         try c.encodeIfPresent(imageFilename,       forKey: .imageFilename)
+        try c.encodeIfPresent(speaker,             forKey: .speaker)
+        try c.encodeIfPresent(notice,              forKey: .notice)
         try c.encodeIfPresent(translation,         forKey: .translation)
         try c.encodeIfPresent(translationLanguage, forKey: .translationLanguage)
+        try c.encodeIfPresent(translatedSourceText, forKey: .translatedSourceText)
+    }
+}
+
+// MARK: - System notices
+
+extension Caption {
+
+    /// Non-speech timeline markers rendered as a centered divider row in
+    /// the feed. Persisted with the session so the boundaries survive
+    /// restarts and appear in history/export.
+    nonisolated enum Notice: String, Codable, Sendable, Hashable {
+        /// The engine reconnected after a network drop. The new
+        /// server-side session restarts diarization — speaker labels
+        /// after this marker are re-assigned and are NOT linked to
+        /// labels before it.
+        case streamResumed
+        /// Transcription was stopped and started again. Same effect as
+        /// `streamResumed` on speaker numbering.
+        case transcriptionRestarted
+
+        /// One-line human-readable text used by the feed row, "Copy all"
+        /// and the transcript export.
+        var message: String {
+            switch self {
+            case .streamResumed:
+                return "Stream reconnected — speaker labels below are re-assigned and may not be the same people as earlier labels."
+            case .transcriptionRestarted:
+                return "Transcription restarted — speaker labels below are re-assigned and may not be the same people as earlier labels."
+            }
+        }
+    }
+}
+
+// MARK: - Speaker presentation helpers
+
+extension Caption {
+
+    /// Display label for a chat-global speaker id, honouring
+    /// user-assigned names from the session's `speakerNames` map.
+    /// Returns nil when there is no speaker; falls back to the default
+    /// "Speaker N" label (id + 1) when no custom name is set.
+    static func speakerLabel(id: Int?, names: [String: String]?) -> String? {
+        guard let id else { return nil }
+        if let custom = names?["\(id)"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !custom.isEmpty {
+            return custom
+        }
+        return "Speaker \(id + 1)"
+    }
+
+    /// Stable color per speaker index so the same person gets the same
+    /// badge color across bubbles, sessions and windows.
+    static func speakerTint(_ index: Int) -> Color {
+        let palette: [Color] = [.purple, .pink, .orange, .teal, .indigo, .mint, .brown, .cyan]
+        return palette[abs(index) % palette.count]
+    }
+
+    /// Renumber per-source engine speaker indices onto a chat-global
+    /// sequence in first-spoken order. Engines number speakers
+    /// independently per audio source (mic and system each run their own
+    /// diarization session), so the raw values collide across sources —
+    /// this pure mapping gives every distinct (source, voice) pair a
+    /// unique id for display. Used to migrate legacy sessions that were
+    /// persisted before the global map existed. Returns the possibly
+    /// rewritten captions plus the derived map.
+    static func renumberSpeakers(_ captions: [Caption]) -> (captions: [Caption], map: [String: Int]) {
+        var map: [String: Int] = [:]
+        var next = 0
+        for caption in captions.sorted(by: { $0.startedAt < $1.startedAt }) {
+            guard let raw = caption.speaker else { continue }
+            let key = "\(caption.source.rawValue):\(raw)"
+            if map[key] == nil {
+                map[key] = next
+                next += 1
+            }
+        }
+        var out = captions
+        for idx in out.indices {
+            guard let raw = out[idx].speaker else { continue }
+            out[idx].speaker = map["\(out[idx].source.rawValue):\(raw)"]
+        }
+        return (out, map)
     }
 }

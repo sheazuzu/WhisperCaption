@@ -31,9 +31,8 @@ import Translation
 ///        entry; each mounts a `.translationTask` and calls our
 ///        `run(session:source:)` when the session opens.
 ///   2. `run(session:source:)` loops while not cancelled:
-///        - Drains every caption of that source language needing
-///          translation right now.
-///        - Sleeps 250 ms when the queue is empty.
+///        - Translates the latest snapshot, prioritizing live captions.
+///        - Throttles interim requests to 600 ms; polls every 100 ms.
 ///   3. User changes target language → configurations recompute →
 ///      SwiftUI cancels old sessions, opens new ones with new target.
 ///   4. User changes language selection → configurations recompute →
@@ -44,11 +43,11 @@ import Translation
 /// Skipped captions (never enqueued):
 ///   - mic side — translation is a "what the other side just said" feature;
 ///   - source language equals target — excluded from sessions entirely;
-///   - finalized + already translated to current target — idempotent.
+///   - current text already translated to current target — idempotent.
 ///
-/// Interim (non-final) captions DO get translated, live, every poll.
-/// The `inFlight` throttle caps us at one outstanding request per
-/// caption ID, and we drop interim text below 4 visible characters.
+/// Interim captions are translated without waiting for silence or finalization.
+/// `inFlight` caps us at one outstanding request per caption ID, and interim
+/// text below 4 visible characters is skipped.
 @MainActor
 @Observable
 final class CaptionTranslator {
@@ -194,7 +193,7 @@ final class CaptionTranslator {
     ///   * **Auto** — the CC HUD pipeline. Routes by `caption.language ==
     ///     source`, system side only, only while `translationEnabled` is on,
     ///     skip captions already translated to the current target.
-    private func pending(for source: Language) -> [Caption] {
+    func pending(for source: Language) -> [Caption] {
         guard let stream, let settings else { return [] }
         let target = settings.translationTargetLanguage
 
@@ -215,11 +214,18 @@ final class CaptionTranslator {
             guard settings.translationEnabled else { return false }
             guard cap.source == .system else { return false }
             if !cap.isFinal && trimmed.count < Self.minInterimChars { return false }
-            if cap.isFinal, cap.translation != nil, cap.translationLanguage == target {
+            if cap.translation != nil, cap.translationLanguage == target,
+               cap.translatedSourceText == cap.text {
                 return false
             }
             guard let lang = cap.language else { return false }
             return lang == source
+        }.sorted { lhs, rhs in
+            let lhsManual = pendingManual[lhs.id] != nil
+            let rhsManual = pendingManual[rhs.id] != nil
+            if lhsManual != rhsManual { return lhsManual }
+            if lhs.isFinal != rhs.isFinal { return !lhs.isFinal }
+            return lhs.startedAt > rhs.startedAt
         }
     }
 
@@ -233,59 +239,98 @@ final class CaptionTranslator {
     /// language. Returns when the task is cancelled (configuration changed,
     /// session closed, or module unmounted).
     func run(session: TranslationSession, source: Language) async {
+        await run(source: source) { text in
+            let response = try await session.translate(text)
+            return response.targetText
+        }
+    }
+
+    func run(source: Language, translate: @MainActor (String) async throws -> String) async {
         guard let stream, let settings else { return }
         let target = settings.translationTargetLanguage
+        let clock = ContinuousClock()
+        var nextInterimAt = clock.now
+        var consecutiveInterims = 0
+        var retries: [UUID: (deadline: ContinuousClock.Instant, delay: Int, isFinal: Bool)] = [:]
+        enum AttemptError: Error { case emptyResponse }
 
         log.info("session opened: \(source.rawValue, privacy: .public) → \(target.rawValue, privacy: .public)")
-
-        while !Task.isCancelled {
-            let work = pending(for: source)
-            if work.isEmpty {
-                try? await Task.sleep(nanoseconds: 250_000_000) // 250 ms
-                continue
-            }
-            for cap in work {
-                if Task.isCancelled { return }
-                // Bail if target changed — the session for the new target
-                // will handle any remaining work.
-                guard settings.translationTargetLanguage == target else { return }
-                guard !inFlight.contains(cap.id) else { continue }
-                inFlight.insert(cap.id)
-                let wasManual = pendingManual[cap.id] != nil
-                do {
-                    let captureText = cap.text
-                    let response = try await session.translate(captureText)
-                    let translated = response.targetText.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !translated.isEmpty {
-                        // Hand the source text we actually translated back
-                        // to the store. If the bubble's text changed while
-                        // we were awaiting, `setTranslation` will drop the
-                        // result and we'll re-translate next poll.
-                        stream.setTranslation(translated, sourceText: captureText, language: target, forCaptionID: cap.id)
-                    }
-                    if wasManual {
-                        pendingManual.removeValue(forKey: cap.id)
-                    }
-                } catch {
-                    log.warning("translate failed for \(cap.id, privacy: .public): \(error.localizedDescription, privacy: .public)")
-                    permanentlyFailed.insert(cap.id)
-                    if wasManual {
-                        // Don't requeue forever — surface the failure and let
-                        // the user retry via the menu (Re-translate clears
-                        // permanentlyFailed before re-enqueueing).
-                        pendingManual.removeValue(forKey: cap.id)
-                    }
-                }
-                inFlight.remove(cap.id)
-                if wasManual {
-                    // Drop the source-language session if it's no longer
-                    // serving auto OR any other manual request.
-                    recomputeConfigurations()
-                }
-            }
+        defer {
+            log.info("session closed: \(source.rawValue, privacy: .public) → \(target.rawValue, privacy: .public)")
         }
 
-        log.info("session closed: \(source.rawValue, privacy: .public) → \(target.rawValue, privacy: .public)")
+        while !Task.isCancelled {
+            guard settings.translationTargetLanguage == target else { return }
+            let now = clock.now
+            let captionIDs = Set(stream.captions.map(\.id))
+            retries = retries.filter { captionIDs.contains($0.key) }
+            let work = pending(for: source).filter { cap in
+                if let retry = retries[cap.id], now < retry.deadline,
+                   retry.isFinal || !cap.isFinal {
+                    return false
+                }
+                return cap.isFinal || pendingManual[cap.id] != nil || now >= nextInterimAt
+            }
+            let overdueFinal = consecutiveInterims >= 2
+                ? work.filter(\.isFinal).min(by: { $0.startedAt < $1.startedAt })
+                : nil
+            guard let cap = work.first(where: { pendingManual[$0.id] != nil }) ?? overdueFinal ?? work.first else {
+                do {
+                    try await Task.sleep(for: .milliseconds(100))
+                } catch {
+                    return
+                }
+                continue
+            }
+
+            inFlight.insert(cap.id)
+            defer { inFlight.remove(cap.id) }
+            if !cap.isFinal {
+                nextInterimAt = now.advanced(by: .milliseconds(600))
+                consecutiveInterims += 1
+            } else {
+                consecutiveInterims = 0
+            }
+            let wasManual = pendingManual[cap.id] != nil
+            let sessionID = stream.activeSession.id
+            do {
+                let response = try await translate(cap.text)
+                try Task.checkCancellation()
+                guard settings.translationTargetLanguage == target else { return }
+                guard wasManual || settings.translationEnabled else { return }
+                guard stream.activeSession.id == sessionID,
+                      let current = stream.captions.first(where: { $0.id == cap.id }),
+                      current.language == cap.language else { continue }
+                let translated = response.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !translated.isEmpty else { throw AttemptError.emptyResponse }
+                retries.removeValue(forKey: cap.id)
+                let accepted = stream.setTranslation(
+                    translated, sourceText: cap.text, language: target, forCaptionID: cap.id
+                )
+                if accepted && wasManual {
+                    pendingManual.removeValue(forKey: cap.id)
+                }
+            } catch is CancellationError {
+                return
+            } catch {
+                guard !Task.isCancelled, settings.translationTargetLanguage == target else { return }
+                guard wasManual || settings.translationEnabled else { return }
+                guard stream.activeSession.id == sessionID,
+                      let current = stream.captions.first(where: { $0.id == cap.id }),
+                      current.language == cap.language else { continue }
+                log.warning("translate failed for \(cap.id, privacy: .public): \(error.localizedDescription, privacy: .private)")
+                if wasManual {
+                    permanentlyFailed.insert(cap.id)
+                    pendingManual.removeValue(forKey: cap.id)
+                } else {
+                    let delay = min((retries[cap.id]?.delay ?? 1) * 2, 30)
+                    retries[cap.id] = (clock.now.advanced(by: .seconds(delay)), delay, cap.isFinal)
+                }
+            }
+            if wasManual && pendingManual[cap.id] == nil {
+                recomputeConfigurations()
+            }
+        }
     }
 }
 

@@ -21,9 +21,11 @@ nonisolated enum Log {
     static let ScreenshotCapture = Logger(subsystem: subsystem, category: "ScreenshotCapture")
     static let ChatHistoryStore = Logger(subsystem: subsystem, category: "ChatHistoryStore")
     static let ChatImageStore = Logger(subsystem: subsystem, category: "ChatImageStore")
+    static let Minutes = Logger(subsystem: subsystem, category: "Minutes")
     static let CaptionTranslator = Logger(subsystem: subsystem, category: "CaptionTranslator")
     static let HUD = Logger(subsystem: subsystem, category: "HUD")
     static let Permissions = Logger(subsystem: subsystem, category: "Permissions")
     static let Settings = Logger(subsystem: subsystem, category: "Settings")
     static let App = Logger(subsystem: subsystem, category: "App")
+    static let diagnostics = DiagnosticLogStore.shared
 }

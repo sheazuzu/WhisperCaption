@@ -33,7 +33,7 @@ struct MemoryLeakTests {
         do {
             let stream = CaptionStream()
             stream.attach(settings: SettingsStore(), history: temp.store)
-            stream.appendScreenshot(pngData: CaptionFixtures.tinyPNG, label: "x")
+            stream.applyCaption(CaptionFixtures.caption(text: "x"))
             stream.flushNow()
             weakStream = stream
         }

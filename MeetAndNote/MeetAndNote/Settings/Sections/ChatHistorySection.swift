@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 /// Settings page for browsing and deleting persisted chat sessions.
@@ -7,6 +8,7 @@ struct ChatHistorySection: View {
 
     @Environment(ChatHistoryStore.self) private var history
     @Environment(CaptionStream.self)   private var stream
+    @Environment(MinutesCoordinator.self) private var minutes
 
     /// Multi-selection set driving the right pane. macOS `List(selection:)`
     /// gives us ⌘-click for toggle and ⇧-click for range natively.
@@ -35,7 +37,25 @@ struct ChatHistorySection: View {
         if id == stream.activeSession.id {
             return stream.captions
         }
-        return loadedSession?.captions ?? []
+        guard let session = loadedSession else { return [] }
+        // Legacy sessions (persisted before the chat-global speaker map
+        // existed) carry per-source engine indices that collide across
+        // sources — renumber for display so "Speaker N" stays unique per
+        // person, matching what the main window shows.
+        if session.speakerMap == nil {
+            return Caption.renumberSpeakers(session.captions).captions
+        }
+        return session.captions
+    }
+
+    /// User-assigned speaker names for the session being previewed —
+    /// same resolution rules as the main window badges.
+    private var displayedSpeakerNames: [String: String]? {
+        guard let id = singleSelectedID else { return nil }
+        if id == stream.activeSession.id {
+            return stream.activeSession.speakerNames
+        }
+        return loadedSession?.speakerNames
     }
 
     private var hasDisplayedSession: Bool {
@@ -163,7 +183,7 @@ struct ChatHistorySection: View {
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
-                .help("Save the selected chat to a ZIP containing chat.md and a media/ folder with the screenshots.")
+                .help("Save the selected chat to a ZIP containing chat.md, available minutes.md, and a media/ folder with the screenshots.")
 
                 Button(role: .destructive) {
                     pendingDeleteIDs = selectedIDs
@@ -268,7 +288,7 @@ struct ChatHistorySection: View {
                     if displayedCaptions.isEmpty {
                         emptyPreview
                     } else {
-                        previewFeed(sessionID: id, captions: displayedCaptions)
+                        previewFeed(sessionID: id, captions: displayedCaptions, speakerNames: displayedSpeakerNames)
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -384,12 +404,25 @@ struct ChatHistorySection: View {
         .background(Color(nsColor: .controlBackgroundColor))
     }
 
-    private func previewFeed(sessionID: String, captions: [Caption]) -> some View {
+    private func previewFeed(sessionID: String, captions: [Caption], speakerNames: [String: String]?) -> some View {
         let imageStore = history.imageStore(forSessionID: sessionID)
         return ScrollView {
             LazyVStack(alignment: .leading, spacing: 6) {
                 ForEach(captions) { caption in
-                    PreviewBubble(caption: caption, imageStore: imageStore)
+                    if let notice = caption.notice {
+                        // System notices render as thin centered rows —
+                        // same speaker-continuity markers as the main
+                        // window feed.
+                        Label(notice.message, systemImage: "arrow.triangle.2.circlepath")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .multilineTextAlignment(.center)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 2)
+                    } else {
+                        PreviewBubble(caption: caption, imageStore: imageStore, speakerNames: speakerNames)
+                    }
                 }
             }
             .padding(14)
@@ -417,28 +450,77 @@ struct ChatHistorySection: View {
     private func exportSelected() {
         guard !selectedIDs.isEmpty else { return }
 
-        var payloads: [ChatExporter.Payload] = []
-        for id in selectedIDs {
+        var transcripts: [ChatExporter.Payload] = []
+        for id in selectedIDs.sorted() {
             let imageStore = history.imageStore(forSessionID: id)
             if id == stream.activeSession.id {
                 var snapshot = stream.activeSession
                 snapshot.captions = stream.captions
                 snapshot.updatedAt = Date()
-                payloads.append(.init(session: snapshot, imageStore: imageStore))
+                transcripts.append(.init(session: snapshot, imageStore: imageStore))
             } else if let session = history.load(id: id) {
-                payloads.append(.init(session: session, imageStore: imageStore))
+                transcripts.append(.init(session: session, imageStore: imageStore))
+            } else {
+                let alert = NSAlert()
+                alert.messageText = "Could Not Load Selected Chat"
+                alert.informativeText = "A selected chat is unavailable. Refresh the history and try again. Nothing has been exported."
+                alert.alertStyle = .warning
+                alert.addButton(withTitle: "OK")
+                alert.runModal()
+                return
             }
+        }
+
+        var payloads: [ChatExporter.Payload] = []
+        var minutesUnavailable = false
+        for transcript in transcripts {
+            do {
+                let markdown = try minutes.exportMarkdown(for: transcript.session)
+                payloads.append(.init(
+                    session: transcript.session,
+                    imageStore: transcript.imageStore,
+                    minutesMarkdown: markdown
+                ))
+            } catch {
+                minutesUnavailable = true
+            }
+        }
+        if minutesUnavailable {
+            let alert = NSAlert()
+            alert.messageText = "Meeting Minutes Could Not Be Exported"
+            alert.informativeText = "The saved minutes for one or more selected chats could not be read safely. Export only transcripts and screenshots for all selected chats, or cancel. No minutes will be regenerated or sent to a cloud service."
+            alert.alertStyle = .warning
+            alert.addButton(withTitle: "Cancel")
+            alert.addButton(withTitle: "Export Transcripts Only")
+            guard alert.runModal() == .alertSecondButtonReturn else { return }
+            payloads = transcripts
         }
         ChatExporter.run(payloads: payloads)
     }
 
+    private var activeSessionDeletionBlocked: Bool {
+        if case .running = stream.state { return true }
+        return stream.state.isBusy || stream.isCleaningUp
+    }
+
     private func confirmDelete(ids: Set<String>) {
+        pendingDeleteIDs = nil
         let containsActive = ids.contains(stream.activeSession.id)
-        for id in ids {
-            history.delete(id: id)
+        if containsActive && activeSessionDeletionBlocked {
+            let alert = NSAlert()
+            alert.messageText = "Stop Capture Before Deleting"
+            alert.informativeText = "The current chat is still capturing or finishing cleanup. Stop capture and wait for it to finish before deleting this selection."
+            alert.alertStyle = .warning
+            alert.addButton(withTitle: "OK")
+            alert.runModal()
+            return
         }
+        minutes.prepareForDeletion(ids: ids)
         if containsActive {
             stream.newSession()
+        }
+        for id in ids {
+            history.delete(id: id)
         }
         selectedIDs.subtract(ids)
         if selectedIDs.isEmpty, history.index.contains(where: { $0.id == stream.activeSession.id }) {
@@ -526,6 +608,7 @@ private struct SessionRow: View {
 private struct PreviewBubble: View {
     let caption: Caption
     let imageStore: ChatImageStore
+    var speakerNames: [String: String]? = nil
 
     private var alignment: HorizontalAlignment {
         caption.source == .microphone ? .trailing : .leading
@@ -571,9 +654,21 @@ private struct PreviewBubble: View {
                         )
                         .textSelection(.enabled)
                 }
-                Text(caption.startedAt.formatted(date: .omitted, time: .standard))
-                    .font(.caption2)
-                    .foregroundStyle(.tertiary)
+                HStack(spacing: 6) {
+                    if let speaker = caption.speaker {
+                        HStack(spacing: 3) {
+                            Circle()
+                                .fill(Caption.speakerTint(speaker))
+                                .frame(width: 5, height: 5)
+                            Text(Caption.speakerLabel(id: speaker, names: speakerNames) ?? "")
+                                .foregroundStyle(Caption.speakerTint(speaker))
+                        }
+                        .font(.caption2.weight(.bold))
+                    }
+                    Text(caption.startedAt.formatted(date: .omitted, time: .standard))
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                }
             }
             if alignment == .leading { Spacer(minLength: 24) }
         }

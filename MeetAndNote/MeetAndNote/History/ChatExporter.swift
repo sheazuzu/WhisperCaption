@@ -36,6 +36,13 @@ enum ChatExporter {
     struct Payload {
         let session: ChatSession
         let imageStore: ChatImageStore
+        let minutesMarkdown: String?
+
+        init(session: ChatSession, imageStore: ChatImageStore, minutesMarkdown: String? = nil) {
+            self.session = session
+            self.imageStore = imageStore
+            self.minutesMarkdown = minutesMarkdown
+        }
     }
 
     /// Bundles the given session into a temporary ZIP, then copies the ZIP
@@ -45,6 +52,13 @@ enum ChatExporter {
         defer { try? FileManager.default.removeItem(at: temp.root) }
 
         try writeMarkdown(payload.session, to: temp.markdownURL)
+        if let minutesMarkdown = payload.minutesMarkdown {
+            try minutesMarkdown.write(
+                to: temp.bundle.appendingPathComponent("minutes.md"),
+                atomically: true,
+                encoding: .utf8
+            )
+        }
         try writeMedia(payload.session, imageStore: payload.imageStore, to: temp.mediaURL)
         try zipFolder(temp.bundle, to: destination)
         log.info("exported chat \(payload.session.id, privacy: .public) → \(destination.path, privacy: .public)")
@@ -168,7 +182,7 @@ enum ChatExporter {
         // Chronological pass — same order the UI shows captions.
         let ordered = session.captions.sorted { $0.startedAt < $1.startedAt }
         for caption in ordered {
-            out += renderCaption(caption)
+            out += renderCaption(caption, speakerNames: session.speakerNames)
             out += "\n"
         }
         return out
@@ -181,9 +195,17 @@ enum ChatExporter {
     ///
     ///     ### 14:32:11 · Screenshot
     ///     ![Snapshot · Studio Display · 12:56:43](media/<filename>.png)
-    private static func renderCaption(_ caption: Caption) -> String {
+    private static func renderCaption(_ caption: Caption, speakerNames: [String: String]?) -> String {
         let time = formatTime(caption.startedAt)
-        let sourceLabel = sourceLabel(for: caption)
+
+        // System notices (e.g. stream-resumed markers) become blockquote
+        // lines so exported transcripts carry the same
+        // speaker-continuity warnings the UI shows.
+        if let notice = caption.notice {
+            return "> **\(time)** — \(escapeInline(notice.message))\n\n"
+        }
+
+        let sourceLabel = sourceLabel(for: caption, speakerNames: speakerNames)
         let langSuffix: String
         if let lang = caption.language {
             langSuffix = " (\(lang.badge))"
@@ -209,14 +231,19 @@ enum ChatExporter {
         return body
     }
 
-    private static func sourceLabel(for caption: Caption) -> String {
+    private static func sourceLabel(for caption: Caption, speakerNames: [String: String]?) -> String {
         if caption.imageFilename != nil {
             return "Screenshot"
         }
+        let base: String
         switch caption.source {
-        case .microphone: return "Microphone"
-        case .system:     return "System audio"
+        case .microphone: base = "Microphone"
+        case .system:     base = "System audio"
         }
+        if let label = Caption.speakerLabel(id: caption.speaker, names: speakerNames) {
+            return "\(base) · \(label)"
+        }
+        return base
     }
 
     private static func escapeInline(_ s: String) -> String {
@@ -259,17 +286,14 @@ enum ChatExporter {
     private static func zipFolder(_ folder: URL, to destination: URL) throws {
         // Make sure parent exists; SavePanel takes care of that for us
         // normally, but a hand-typed path under a missing dir would fail.
-        try? FileManager.default.createDirectory(
+        try FileManager.default.createDirectory(
             at: destination.deletingLastPathComponent(),
             withIntermediateDirectories: true
         )
 
-        // SavePanel only confirms overwrite for files that already exist,
-        // so an existing destination is fine — but FileManager.copyItem
-        // throws on a clobber. Remove first.
-        if FileManager.default.fileExists(atPath: destination.path) {
-            try FileManager.default.removeItem(at: destination)
-        }
+        let stagedArchive = destination.deletingLastPathComponent()
+            .appendingPathComponent(".meetandnote-export-\(UUID().uuidString).zip")
+        defer { try? FileManager.default.removeItem(at: stagedArchive) }
 
         let coordinator = NSFileCoordinator()
         var coordinatorError: NSError?
@@ -281,7 +305,7 @@ enum ChatExporter {
             error: &coordinatorError
         ) { zipURL in
             do {
-                try FileManager.default.copyItem(at: zipURL, to: destination)
+                try FileManager.default.copyItem(at: zipURL, to: stagedArchive)
             } catch {
                 copyError = error
             }
@@ -289,6 +313,11 @@ enum ChatExporter {
 
         if let error = coordinatorError { throw error }
         if let error = copyError { throw error }
+        if FileManager.default.fileExists(atPath: destination.path) {
+            _ = try FileManager.default.replaceItemAt(destination, withItemAt: stagedArchive)
+        } else {
+            try FileManager.default.moveItem(at: stagedArchive, to: destination)
+        }
     }
 
     // MARK: - Errors

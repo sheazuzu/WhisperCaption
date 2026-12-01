@@ -104,7 +104,7 @@ final class CCHUDController {
         if let demo = demoCaptions { return demo }
 
         let system = stream.captions
-            .filter { $0.source == .system }
+            .filter { $0.source == .system && $0.notice == nil }
             .sorted { $0.startedAt < $1.startedAt }
 
         if system.count <= 2 { return system }
@@ -181,10 +181,7 @@ final class CCHUDController {
             rootView: CCHUDView(
                 captions: initialCaptions,
                 backgroundOpacity: store.opacity(for: .ccHUD),
-                backgroundColor: store.ccBackgroundColor,
-                previousLineColor: store.ccPreviousLineColor,
-                currentLineColor: store.ccCurrentLineColor,
-                translationColor: store.ccTranslationColor
+                appearance: store.appearance
             )
         )
         host.wantsLayer = true
@@ -234,17 +231,14 @@ final class CCHUDController {
     }
 
     /// Reaches into the (possibly nil) host view and pushes a fresh
-    /// rootView with the latest captions / opacity / colours.
+    /// rootView with the latest captions / opacity / appearance.
     /// `NSHostingView` is fine with rapid `rootView` reassignment —
     /// diffing is internal.
     private func updateHost(captions: [Caption]) {
         host?.rootView = CCHUDView(
             captions: captions,
             backgroundOpacity: store.opacity(for: .ccHUD),
-            backgroundColor: store.ccBackgroundColor,
-            previousLineColor: store.ccPreviousLineColor,
-            currentLineColor: store.ccCurrentLineColor,
-            translationColor: store.ccTranslationColor
+            appearance: store.appearance
         )
     }
 
@@ -321,10 +315,7 @@ final class CCHUDController {
             _ = self.store.ccHUDBottomOffsetByDisplay
             _ = self.store.targetDisplayUUID
             _ = self.store.windowsHiddenFromCapture
-            _ = self.store.ccBackgroundColorHex
-            _ = self.store.ccPreviousLineColorHex
-            _ = self.store.ccCurrentLineColorHex
-            _ = self.store.ccTranslationColorHex
+            _ = self.store.appearance
         } onChange: { [weak self] in
             Task { @MainActor [weak self] in
                 guard let self else { return }

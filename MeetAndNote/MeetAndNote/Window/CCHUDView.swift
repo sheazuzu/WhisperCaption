@@ -7,12 +7,11 @@ import SwiftUI
 ///   Row 1  ← previous caption, dimmed
 ///   Row 2  ← current caption (may still be interim), bright
 ///
-/// Background plate is solid black with user-tunable opacity. A soft
-/// inner outline keeps the strip looking like a finished UI element
-/// rather than a black rectangle painted on the desktop.
+/// Background and text follow the app theme; user-tunable opacity applies
+/// only to the background plate.
 ///
 /// The view is owned by `CCHUDController`, which decides what to show
-/// and when. The view itself is a dumb reader of two arrays + opacity.
+/// and when.
 struct CCHUDView: View {
 
     /// Captions to render. The controller passes 0–2 entries:
@@ -22,32 +21,18 @@ struct CCHUDView: View {
     ///   - 2  → previous (older) at index 0, current at index 1.
     let captions: [Caption]
 
-    /// 0.0 ... 1.0 — applied to the background fill so the user
-    /// can dial how much of the page bleeds through. Multiplied with the
-    /// background colour's own alpha.
+    /// 0.0 ... 1.0 — applied only to the background fill.
     let backgroundOpacity: Double
-
-    /// User-configurable colours. Defaulted so the SwiftUI previews and
-    /// any callers that haven't been updated still compile / render.
-    let backgroundColor: Color
-    let previousLineColor: Color
-    let currentLineColor: Color
-    let translationColor: Color
+    let appearance: AppearanceMode
 
     init(
         captions: [Caption],
         backgroundOpacity: Double,
-        backgroundColor: Color = .black,
-        previousLineColor: Color = .white,
-        currentLineColor: Color = .white,
-        translationColor: Color = Color(red: 1.00, green: 0.85, blue: 0.40)
+        appearance: AppearanceMode = .system
     ) {
         self.captions = captions
         self.backgroundOpacity = backgroundOpacity
-        self.backgroundColor = backgroundColor
-        self.previousLineColor = previousLineColor
-        self.currentLineColor = currentLineColor
-        self.translationColor = translationColor
+        self.appearance = appearance
     }
 
     var body: some View {
@@ -59,29 +44,25 @@ struct CCHUDView: View {
                 .padding(.vertical, 14)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
         }
+        .preferredColorScheme(appearance.colorScheme)
     }
 
     // MARK: - Background
 
     private var background: some View {
         ZStack {
-            // User-tinted plate with user-controlled opacity — sells the
-            // "movie subtitles" feel and stays legible on any page.
             RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .fill(backgroundColor.opacity(backgroundOpacity))
+                .fill(Color(nsColor: .windowBackgroundColor).opacity(backgroundOpacity))
 
-            // Hair-thin inner highlight (top edge). Keeps the strip from
-            // reading as a flat black slab.
             RoundedRectangle(cornerRadius: 18, style: .continuous)
                 .strokeBorder(
                     LinearGradient(
-                        colors: [Color.white.opacity(0.10), .clear],
+                        colors: [Color.primary.opacity(0.10), .clear],
                         startPoint: .top,
                         endPoint: .bottom
                     ),
                     lineWidth: 0.7
                 )
-                .blendMode(.plusLighter)
                 .allowsHitTesting(false)
         }
         .shadow(color: .black.opacity(0.35), radius: 10, y: 4)
@@ -98,11 +79,11 @@ struct CCHUDView: View {
             VStack(spacing: 4) {
                 Text("░░░ ▁▁ ▂▂ ▃▃ ▂▂ ▁▁ ░░░")
                     .font(.system(.title3, design: .monospaced))
-                    .foregroundStyle(.white.opacity(0.55))
+                    .foregroundStyle(.secondary)
                     .tracking(2)
                 Text("waiting for system audio…")
                     .font(.system(size: 13, weight: .regular, design: .rounded))
-                    .foregroundStyle(.white.opacity(0.45))
+                    .foregroundStyle(.secondary)
             }
             .frame(maxWidth: .infinity, alignment: .center)
         } else {
@@ -171,20 +152,17 @@ struct CCHUDView: View {
     @ViewBuilder
     private func captionLine(_ caption: Caption, style: LineStyle, sizes: LineSizes) -> some View {
         let isCurrent = style == .current
-        let lineColor = isCurrent ? currentLineColor : previousLineColor
         VStack(alignment: .leading, spacing: 2) {
             Text(caption.text)
                 .font(.system(size: style.fontSize(sizes), weight: style.weight, design: .rounded))
-                .foregroundStyle(lineColor)
-                .opacity(isCurrent ? 1.0 : 0.55)
+                .foregroundStyle(isCurrent ? Color.primary : Color.secondary)
                 .multilineTextAlignment(.leading)
                 .frame(maxWidth: .infinity, alignment: .leading)
 
             if let translation = caption.translation, !translation.isEmpty {
                 Text(translation)
                     .font(.system(size: style.translationSize(sizes), weight: .regular, design: .rounded))
-                    .foregroundStyle(translationColor)
-                    .opacity(isCurrent ? 0.95 : 0.55)
+                    .foregroundStyle(.secondary)
                     .multilineTextAlignment(.leading)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }

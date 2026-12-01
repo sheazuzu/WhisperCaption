@@ -59,10 +59,6 @@ final class MenuBarController {
     /// that captures `@Environment(\.openWindow)` / `\.dismissWindow`.
     @ObservationIgnored var mainHUDAction: (() -> Void)?
 
-    /// Take a screenshot of the configured target. Injected by the
-    /// hotkey coordinator (same action the hotkey + intent use).
-    @ObservationIgnored var screenshotAction: (() -> Void)?
-
     /// Open the SwiftUI `Settings` scene. Injected from a SwiftUI bridge
     /// view (`OpenSettingsBridge`) that captures `@Environment(\.openSettings)`
     /// — the AppKit responder-chain selector doesn't reliably reach the
@@ -109,10 +105,6 @@ final class MenuBarController {
         let ccHUD = NSMenuItem(title: "Toggle CC HUD", action: #selector(toggleCCHUD), keyEquivalent: "")
         ccHUD.target = self
         menu.addItem(ccHUD)
-
-        let screenshot = NSMenuItem(title: "Take Screenshot", action: #selector(takeScreenshot), keyEquivalent: "")
-        screenshot.target = self
-        menu.addItem(screenshot)
 
         menu.addItem(.separator())
 
@@ -339,10 +331,6 @@ final class MenuBarController {
         // doesn't need NSApp.activate — `ccHUDAction` (the controller's
         // own toggle) handles its own visibility.
         ccHUDAction?()
-    }
-
-    @objc private func takeScreenshot() {
-        screenshotAction?()
     }
 
     @objc private func translationOff() {

@@ -7,7 +7,6 @@ import AppKit
 ///  • Live theme — `.preferredColorScheme(...)` driven by
 ///    `SettingsStore.appearance`; switches Light/Dark/System without
 ///    reopening the window.
-///  • Accent override — `.tint(...)` driven by `SettingsStore.accentColor`.
 ///
 /// Opened with ⌘, (standard macOS Settings shortcut).
 struct SettingsView: View {
@@ -33,9 +32,6 @@ struct SettingsView: View {
             minHeight: 520, idealHeight: 620, maxHeight: .infinity
         )
         .preferredColorScheme(store.appearance.colorScheme)
-        .tint(store.accentColor.color)
-        .toolbarBackground(.thinMaterial, for: .windowToolbar)
-        .background(SettingsWindowConfigurator())
         .environment(store)
         .onChange(of: searchQuery) { _, _ in
             // Snap the detail view to the first match so the user lands
@@ -70,38 +66,6 @@ struct SettingsView: View {
             .background(Color(nsColor: .windowBackgroundColor))
         }
     }
-}
-
-// MARK: - Window configurator
-
-/// Reaches into the hosting `NSWindow` and flips it into a one-row
-/// `.unifiedCompact` title bar: traffic lights, the sidebar-toggle,
-/// and the section title all share the same thin top strip — instead
-/// of the default two-row layout where the toolbar items sit BELOW
-/// a separate title row.
-///
-/// `Settings { ... }.windowToolbarStyle(.unifiedCompact)` on the Scene
-/// alone doesn't apply this reliably (SwiftUI seems to reset toolbar
-/// style after the window is created with a sidebar split). Walking up
-/// to the NSWindow and setting it directly is the only path that survives.
-private struct SettingsWindowConfigurator: NSViewRepresentable {
-    func makeNSView(context: Context) -> NSView {
-        let view = NSView()
-        DispatchQueue.main.async {
-            guard let window = view.window else { return }
-            window.titlebarAppearsTransparent = true
-            window.titleVisibility = .visible
-            window.styleMask.insert(.fullSizeContentView)
-            window.toolbar?.displayMode = .iconOnly
-            window.toolbarStyle = .unifiedCompact
-            // Strip the minimize button per the Settings HUD descriptor.
-            if !HUDDescriptor.settingsHUD.allowsMinimize {
-                window.styleMask.remove(.miniaturizable)
-            }
-        }
-        return view
-    }
-    func updateNSView(_ nsView: NSView, context: Context) {}
 }
 
 #Preview {

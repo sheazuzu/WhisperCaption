@@ -5,7 +5,7 @@ import Security
 /// per account name in the user's login keychain. We use it for cloud
 /// engine API keys (Deepgram, ElevenLabs) — keeping them out of
 /// UserDefaults (which is effectively plaintext on disk).
-enum KeychainStore {
+nonisolated enum KeychainStore {
 
     private static let service = "com.sheazuzu.MeetAndNote"
 
@@ -29,22 +29,24 @@ enum KeychainStore {
 
     /// Writes `value` for `account`. Empty string deletes the entry.
     static func write(_ value: String, account: String) {
-        if value.isEmpty {
-            delete(account: account)
-            return
-        }
-        guard let data = value.data(using: .utf8) else { return }
+        _ = save(value, account: account)
+    }
 
-        // Try to update first; if the entry doesn't exist, add it.
+    static func save(_ value: String, account: String) -> Bool {
         let query = baseQuery(account: account)
+        if value.isEmpty {
+            let status = SecItemDelete(query as CFDictionary)
+            return status == errSecSuccess || status == errSecItemNotFound
+        }
+        let data = Data(value.utf8)
         let attributes: [String: Any] = [kSecValueData as String: data]
-
-        let updateStatus = SecItemUpdate(query as CFDictionary, attributes as CFDictionary)
-        if updateStatus == errSecItemNotFound {
+        let status = SecItemUpdate(query as CFDictionary, attributes as CFDictionary)
+        if status == errSecItemNotFound {
             var addQuery = query
             addQuery[kSecValueData as String] = data
-            SecItemAdd(addQuery as CFDictionary, nil)
+            return SecItemAdd(addQuery as CFDictionary, nil) == errSecSuccess
         }
+        return status == errSecSuccess
     }
 
     static func delete(account: String) {

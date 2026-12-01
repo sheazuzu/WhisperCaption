@@ -17,9 +17,12 @@ import Foundation
 ///          marks it final, then `forgetLive(source:)` here).
 ///
 ///   * **Splitter** — when accumulated text exceeds `maxChars` we cut at
-///     the nearest sentence boundary (or word boundary if sentence-aware
-///     is off) within the safe zone (last ~30% of the cap). Last-resort
-///     hard cut at the cap if no boundary is in range.
+///     the nearest sentence boundary within the wide safe zone (last
+///     ~60% of the cap; abbreviations like "Mr." don't count), falling
+///     back to a clause separator or word boundary in the narrow zone
+///     (last ~30%). A single emit can cross the cap several times over —
+///     the cut repeats until the remainder fits. Last-resort hard cut at
+///     the cap if no boundary is in range.
 ///
 /// State per source — engine keeps emitting partials/finals with its own
 /// caption ids; we project everything onto our own ids and an offset that
@@ -70,6 +73,19 @@ final class BubbleSplitter {
         /// Wall-clock of last update. Read by the silence task in
         /// `CaptionStream` to decide when to close the bubble.
         var lastUpdatedAt: Date
+        /// Diarization speaker this bubble belongs to (0-based). Sticky
+        /// once set — only a speaker TURN (engine utterance roll with a
+        /// different speaker) breaks the bubble. Engines may attach a
+        /// speaker late (finals carry labels interim results lack), so
+        /// pass-throughs adopt the incoming label while we're still
+        /// unattributed.
+        var speaker: Int?
+        /// True when the engine called its utterance done AND the text we
+        /// are showing ends on a sentence terminator — i.e. this is a
+        /// natural place to close. `CaptionStream`'s silence task reads it
+        /// (via `liveBubble`) and uses a shorter inactivity window, so a
+        /// finished sentence doesn't sit open for the full timeout.
+        var sentenceComplete: Bool
     }
 
     private var state: [CaptionSource: SourceState] = [:]
@@ -77,11 +93,13 @@ final class BubbleSplitter {
     func reset(source: CaptionSource) { state[source] = nil }
     func resetAll() { state.removeAll() }
 
-    /// Returns 0, 1, or 2 captions to push into the chat:
-    /// - 0 — incoming text was empty after trim; nothing to show.
-    /// - 1 — pass-through (with our id) of the live bubble's current text.
-    /// - 2 — split happened: finalised head with prior `ourId`, then
-    ///       the tail under a fresh `ourId`.
+    /// Returns zero or more captions to push into the chat:
+    /// - none — incoming text was empty after trim.
+    /// - one — pass-through (with our id) of the live bubble's current text.
+    /// - two or more — split chain (maxChars crossed, possibly several
+    ///   times over on a long single emit, or a diarization speaker turn):
+    ///   every chunk except the last is a finalised head, the last chunk
+    ///   stays live under the newest `ourId`.
     func process(_ caption: Caption, config: Config) -> [Caption] {
         let source = caption.source
         let captionText = caption.text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -89,6 +107,19 @@ final class BubbleSplitter {
 
         // --- step 1: bring state up to date for the incoming caption ---
         if var s = state[source] {
+            // Speaker TURN: this text is attributed to a different
+            // diarized speaker than the open bubble. Close the bubble as
+            // final under the OLD speaker and open a fresh one — the
+            // lock-into-prefix step below would otherwise merge two people
+            // into a single bubble. Checked BEFORE the engine-id branch so
+            // it also catches a label the engine revises mid-utterance
+            // (same utterance id, different speaker), which used to leave
+            // the rest of the turn filed under the previous speaker.
+            if let oldSpeaker = s.speaker, let newSpeaker = caption.speaker,
+               oldSpeaker != newSpeaker {
+                return closeAndReopen(source: source, state: s, incoming: caption, config: config)
+            }
+
             if s.engineId != caption.id {
                 // Engine has rolled to a new utterance. Lock the
                 // UNCONSUMED portion of the previous engine text into the
@@ -104,11 +135,29 @@ final class BubbleSplitter {
                 }()
                 let liveOld = unconsumed.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !liveOld.isEmpty {
-                    let trimmedPrefix = s.fixedPrefix.trimmingCharacters(in: .whitespacesAndNewlines)
-                    s.fixedPrefix = trimmedPrefix.isEmpty ? liveOld : (trimmedPrefix + " " + liveOld)
+                    s.fixedPrefix = TranscriptText.join(s.fixedPrefix, liveOld)
                 }
                 s.engineId = caption.id
                 s.engineConsumed = 0
+            } else {
+                // Same utterance, new text. Cloud engines only append, so
+                // a raw character offset would be stable — Whisper
+                // doesn't: it re-decodes the whole phrase every time, so
+                // the span we already shipped can come back with a
+                // different word or an extra comma. Re-anchor the offset
+                // against the new string, otherwise the bubble repeats or
+                // swallows a few characters after every split.
+                s.engineConsumed = Self.resyncConsumed(
+                    previous: s.lastEngineText,
+                    next: caption.text,
+                    consumed: s.engineConsumed
+                )
+            }
+            // Late attribution: engines sometimes attach the speaker
+            // label only on finals (interim results lack it). Adopt the
+            // first label this bubble sees without breaking it.
+            if s.speaker == nil, caption.speaker != nil {
+                s.speaker = caption.speaker
             }
             s.lastEngineText = caption.text
             s.lastUpdatedAt = caption.updatedAt
@@ -128,103 +177,127 @@ final class BubbleSplitter {
                 engineId: caption.id,
                 engineConsumed: 0,
                 lastEngineText: caption.text,
-                lastUpdatedAt: caption.updatedAt
+                lastUpdatedAt: caption.updatedAt,
+                speaker: caption.speaker,
+                sentenceComplete: false
             )
         }
 
         var s = state[source]!
 
         // --- step 2: compute the live display text ---
+        // Leading whitespace of the unconsumed engine text is trimmed for
+        // display, but `engineConsumed` indexes the UNtrimmed text — track
+        // it so split bookkeeping below doesn't land short.
+        var liveLeadingWhitespace = 0
         let liveEngineText: String = {
             let total = s.lastEngineText
             guard total.count > s.engineConsumed else { return "" }
             let start = total.index(total.startIndex, offsetBy: s.engineConsumed)
-            return String(total[start...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let raw = total[start...]
+            liveLeadingWhitespace = raw.prefix(while: { $0.isWhitespace || $0.isNewline }).count
+            return String(raw).trimmingCharacters(in: .whitespacesAndNewlines)
         }()
         let prefixTrim = s.fixedPrefix.trimmingCharacters(in: .whitespacesAndNewlines)
-        let displayText: String = {
-            if prefixTrim.isEmpty { return liveEngineText }
-            if liveEngineText.isEmpty { return prefixTrim }
-            return prefixTrim + " " + liveEngineText
-        }()
+        // Script-aware join: no space between two CJK fragments.
+        let displayText = TranscriptText.join(prefixTrim, liveEngineText)
 
-        // --- step 3: split if we crossed the cap ---
-        if displayText.count > config.maxChars,
-           let splitPos = Self.findSplitPosition(in: displayText,
-                                                  maxChars: config.maxChars,
-                                                  sentenceAware: config.sentenceAware) {
+        // --- step 3: split while we're over the cap ---
+        // A single emit can arrive far over `maxChars` (ElevenLabs VAD
+        // commits 200-400 chars at once; a speaker-turn re-entry reopens
+        // with the incoming utterance). Cutting only once per emit left
+        // the tail still over the cap until the next emit — or forever
+        // when that emit was the last. Loop instead: each cut ships a
+        // final head and carries the tail forward until it fits.
+        var finals: [Caption] = []
+        var currentPrefix = prefixTrim
+        var currentLive = liveEngineText
+        var currentLiveLeading = liveLeadingWhitespace
+        var ourId = s.ourId
+        var bubbleStart = s.bubbleStartedAt
 
-            let headEnd = displayText.index(displayText.startIndex, offsetBy: splitPos)
-            let head = displayText[..<headEnd].trimmingCharacters(in: .whitespacesAndNewlines)
-            let tail = displayText[headEnd...].trimmingCharacters(in: .whitespacesAndNewlines)
+        while true {
+            let display = TranscriptText.join(currentPrefix, currentLive)
+            guard display.count > config.maxChars else { break }
+            guard let splitPos = Self.findSplitPosition(in: display,
+                                                        maxChars: config.maxChars,
+                                                        sentenceAware: config.sentenceAware)
+            else { break }
+            let headEnd = display.index(display.startIndex, offsetBy: splitPos)
+            let head = display[..<headEnd].trimmingCharacters(in: .whitespacesAndNewlines)
+            let tail = display[headEnd...].trimmingCharacters(in: .whitespacesAndNewlines)
+            // Degenerate cut (everything one side of the boundary was
+            // whitespace): pass the over-cap text through as-is rather
+            // than emit an empty bubble.
+            if head.isEmpty || tail.isEmpty { break }
 
-            if !head.isEmpty && !tail.isEmpty {
-                let finalised = Caption(
-                    id: s.ourId,
-                    source: source,
-                    text: head,
-                    language: caption.language,
-                    isFinal: true,
-                    startedAt: s.bubbleStartedAt,
-                    updatedAt: caption.updatedAt
-                )
+            finals.append(Caption(
+                id: ourId,
+                source: source,
+                text: head,
+                language: caption.language,
+                isFinal: true,
+                startedAt: bubbleStart,
+                updatedAt: caption.updatedAt,
+                speaker: s.speaker
+            ))
+            ourId = UUID()
+            bubbleStart = Date()
 
-                // For the tail, work out how much came from each side so
-                // the next engine partial doesn't double-count.
-                //
-                // Layout of displayText = prefixTrim + " " + liveEngineText
-                // splitPos counts characters in displayText; same for
-                // headLength = head.count (after trim, ~= splitPos).
-                //
-                // If splitPos <= prefixTrim.count: cut inside the prefix.
-                //   tail = prefixTrim[splitPos:] + " " + liveEngineText
-                //   The whole live engine utterance is in tail, so all of
-                //   it is "unconsumed". engineConsumed stays where it was;
-                //   we'll keep reading the engine's text past engineConsumed
-                //   into the new bubble.
-                //   New fixedPrefix = "" and the next emit will see
-                //   liveEngineText == tail's engine portion. But we ALSO
-                //   need the prefix-tail (the unfinalised remnant) to live
-                //   somewhere — put it in fixedPrefix.
-                // If splitPos > prefixTrim.count: cut inside the live
-                //   engine text. The prefix is fully in head; tail is
-                //   entirely from live engine text. Bump engineConsumed by
-                //   (live.count - tail.count) so the next emit sees only
-                //   the new tail and beyond.
-                let newOurId = UUID()
-                let newBubbleStartedAt = Date()
-                if splitPos <= prefixTrim.count {
-                    // Tail spans (remaining prefix) + space + live engine text
-                    let prefixCutIdx = prefixTrim.index(prefixTrim.startIndex, offsetBy: splitPos)
-                    let prefixTail = String(prefixTrim[prefixCutIdx...])
-                        .trimmingCharacters(in: .whitespacesAndNewlines)
-                    s.fixedPrefix = prefixTail
-                    // engineConsumed unchanged; lastEngineText unchanged.
-                } else {
-                    // Tail is purely from live engine text. The live engine
-                    // text portion that landed in head is
-                    // (liveEngineText.count - tail.count) characters; add
-                    // that to engineConsumed.
-                    let liveLandedInHead = max(0, liveEngineText.count - tail.count)
-                    s.engineConsumed += liveLandedInHead
-                    s.fixedPrefix = ""
-                }
-                s.ourId = newOurId
-                s.bubbleStartedAt = newBubbleStartedAt
-                s.lastUpdatedAt = caption.updatedAt
-                state[source] = s
-
-                let tailCaption = Caption(
-                    id: newOurId,
-                    source: source,
-                    text: tail,
-                    language: caption.language,
-                    isFinal: false,
-                    startedAt: newBubbleStartedAt,
-                    updatedAt: caption.updatedAt
-                )
-                return [finalised, tailCaption]
+            // For the tail, work out how much came from each side so
+            // the next engine partial doesn't double-count.
+            //
+            // Layout of display = currentPrefix + sep + currentLive,
+            // where sep is " " or "" (CJK boundary, see
+            // `TranscriptText.join`).
+            //
+            // If splitPos <= currentPrefix.count: cut inside the prefix.
+            //   tail = prefix[splitPos:] + sep + live text
+            //   The whole live engine utterance stays in the tail, so it
+            //   remains entirely "unconsumed" — engineConsumed stays where
+            //   it was; we'll keep reading the engine's text past it into
+            //   the new bubble. The unfinalised prefix remnant moves into
+            //   fixedPrefix.
+            // If splitPos > currentPrefix.count: cut inside the live
+            //   engine text. The prefix is fully in this head; the tail
+            //   is purely live text. Bump engineConsumed by the live
+            //   characters that landed in the head so the next emit sees
+            //   only the new tail and beyond.
+            if splitPos <= currentPrefix.count {
+                let prefixCutIdx = currentPrefix.index(currentPrefix.startIndex, offsetBy: splitPos)
+                currentPrefix = String(currentPrefix[prefixCutIdx...])
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+            } else {
+                let liveLandedInHead = max(0, currentLive.count - tail.count)
+                s.engineConsumed += currentLiveLeading + liveLandedInHead
+                currentLive = tail
+                currentLiveLeading = 0
+                currentPrefix = ""
             }
+        }
+
+        if !finals.isEmpty {
+            let display = TranscriptText.join(currentPrefix, currentLive)
+            s.ourId = ourId
+            s.bubbleStartedAt = bubbleStart
+            s.fixedPrefix = currentPrefix
+            s.lastUpdatedAt = caption.updatedAt
+            s.sentenceComplete = caption.isFinal
+                && TranscriptText.endsWithSentenceTerminator(display)
+            state[source] = s
+
+            guard !display.isEmpty else { return finals }
+            finals.append(Caption(
+                id: ourId,
+                source: source,
+                text: display,
+                language: caption.language,
+                isFinal: false,
+                startedAt: bubbleStart,
+                updatedAt: caption.updatedAt,
+                speaker: s.speaker
+            ))
+            return finals
         }
 
         // --- step 4: no split. Pass through as a live (not-final) update. ---
@@ -233,6 +306,13 @@ final class BubbleSplitter {
         // the next utterance can append to it.
         if displayText.isEmpty { return [] }
 
+        // Record whether this is a natural close point so the silence
+        // task can shorten its wait instead of always holding the bubble
+        // open for the full inactivity timeout.
+        s.sentenceComplete = caption.isFinal
+            && TranscriptText.endsWithSentenceTerminator(displayText)
+        state[source] = s
+
         let display = Caption(
             id: s.ourId,
             source: source,
@@ -240,15 +320,88 @@ final class BubbleSplitter {
             language: caption.language,
             isFinal: false,
             startedAt: s.bubbleStartedAt,
-            updatedAt: caption.updatedAt
+            updatedAt: caption.updatedAt,
+            speaker: s.speaker
         )
         return [display]
     }
 
+    /// Speaker-turn break: the open bubble described by `s` closes as
+    /// final with everything it has shown so far (under the OLD
+    /// speaker), and the incoming new-speaker utterance opens a fresh
+    /// bubble seeded with its own text. Nothing of the old speaker's
+    /// text carries over.
+    private func closeAndReopen(
+        source: CaptionSource,
+        state s: SourceState,
+        incoming caption: Caption,
+        config: Config
+    ) -> [Caption] {
+        // Everything the current bubble has shown: fixed prefix plus the
+        // unconsumed remainder of the previous engine utterance.
+        let total = s.lastEngineText
+        let unconsumed: String = {
+            guard s.engineConsumed < total.count else { return "" }
+            let idx = total.index(total.startIndex, offsetBy: s.engineConsumed)
+            return String(total[idx...])
+        }()
+        let prefixTrim = s.fixedPrefix.trimmingCharacters(in: .whitespacesAndNewlines)
+        let liveOld = unconsumed.trimmingCharacters(in: .whitespacesAndNewlines)
+        let headText = TranscriptText.join(prefixTrim, liveOld)
+
+        // Mid-utterance label change: the engine kept the same utterance
+        // id, so `caption.text` still contains everything the closing
+        // bubble displayed. Mark that span consumed (re-anchored, because
+        // the text may have been rewritten) so the new speaker's bubble
+        // shows only what follows it. On a normal utterance roll there is
+        // nothing to carry — the whole text is new.
+        let carriedConsumed = s.engineId == caption.id
+            ? Self.resyncConsumed(previous: total, next: caption.text, consumed: total.count)
+            : 0
+
+        // Fresh state seeded with the incoming utterance under the new
+        // speaker.
+        state[source] = SourceState(
+            ourId: UUID(),
+            bubbleStartedAt: Date(),
+            fixedPrefix: "",
+            engineId: caption.id,
+            engineConsumed: carriedConsumed,
+            lastEngineText: caption.text,
+            lastUpdatedAt: caption.updatedAt,
+            speaker: caption.speaker,
+            sentenceComplete: false
+        )
+
+        var out: [Caption] = []
+        if !headText.isEmpty {
+            out.append(Caption(
+                id: s.ourId,
+                source: source,
+                text: headText,
+                language: caption.language,
+                isFinal: true,
+                startedAt: s.bubbleStartedAt,
+                updatedAt: caption.updatedAt,
+                speaker: s.speaker
+            ))
+        }
+        // Re-enter with the fresh state so the new speaker's opening text
+        // goes through the same maxChars / split path as any other emit.
+        // Emitting it directly let a long turn-opening utterance bypass
+        // the cap entirely. Recursion terminates: the state we just stored
+        // carries `caption.speaker` and `caption.id`, so neither the
+        // speaker-turn nor the engine-roll branch fires again.
+        out.append(contentsOf: process(caption, config: config))
+        return out
+    }
+
     /// Snapshot for the silence-driven finaliser on `CaptionStream`.
-    func liveBubble(for source: CaptionSource) -> (id: UUID, lastUpdatedAt: Date)? {
+    /// `sentenceComplete` tells it the bubble is already at a natural
+    /// close point, so it can use a shorter inactivity window.
+    func liveBubble(for source: CaptionSource) -> (id: UUID, lastUpdatedAt: Date, sentenceComplete: Bool)? {
         guard let s = state[source] else { return nil }
-        return (s.ourId, s.lastUpdatedAt)
+        return (s.ourId, s.lastUpdatedAt, s.sentenceComplete)
     }
 
     /// Drop all state for the source so the next emit starts completely
@@ -276,30 +429,143 @@ final class BubbleSplitter {
         s.ourId = UUID()
         s.bubbleStartedAt = Date()
         s.lastUpdatedAt = Date()
+        s.sentenceComplete = false
         state[source] = s
+    }
+
+    // MARK: - Consumed-offset re-anchoring
+
+    /// Length of the trailing slice used to re-locate the shipped prefix
+    /// inside a rewritten engine text. Long enough to be unique in normal
+    /// speech, short enough that one rewritten word doesn't destroy it.
+    private static let resyncAnchorLength = 12
+
+    /// Re-anchor `engineConsumed` against a possibly-rewritten engine text.
+    ///
+    /// `engineConsumed` is a character offset into the engine's current
+    /// utterance marking everything we already shipped. Cloud engines only
+    /// append to an in-flight utterance, so the offset stays valid.
+    /// Whisper re-decodes the whole phrase on every interim update, so the
+    /// shipped span can come back with a different word, one more comma or
+    /// different capitalisation — and slicing the new string at the old
+    /// offset then duplicates or swallows a few characters.
+    ///
+    /// Strategy: keep the offset when the prefix is unchanged; otherwise
+    /// locate the tail of the shipped prefix in the new text (preferring
+    /// the occurrence closest to the old offset) and cut there; if the
+    /// anchor itself was rewritten, fall back to the old offset clamped to
+    /// the new length — i.e. the previous behaviour.
+    static func resyncConsumed(previous: String, next: String, consumed: Int) -> Int {
+        guard consumed > 0 else { return 0 }
+        if previous == next { return consumed }
+
+        let prev = Array(previous)
+        let new = Array(next)
+        let shipped = min(consumed, prev.count)
+        guard shipped > 0 else { return min(consumed, new.count) }
+
+        // Unchanged prefix — nothing to do.
+        if shipped <= new.count, Array(prev[0..<shipped]) == Array(new[0..<shipped]) {
+            return consumed
+        }
+
+        let anchorLength = min(resyncAnchorLength, shipped)
+        let anchor = Array(prev[(shipped - anchorLength)..<shipped])
+        if let end = anchorEnd(of: anchor, in: new, nearest: consumed) {
+            return end
+        }
+        return min(consumed, new.count)
+    }
+
+    /// End index (exclusive) of the occurrence of `anchor` in `text` whose
+    /// end sits closest to `target`.
+    private static func anchorEnd(of anchor: [Character], in text: [Character], nearest target: Int) -> Int? {
+        guard !anchor.isEmpty, anchor.count <= text.count else { return nil }
+        var best: Int?
+        for start in 0...(text.count - anchor.count) {
+            guard Array(text[start..<(start + anchor.count)]) == anchor else { continue }
+            let end = start + anchor.count
+            if let current = best, abs(current - target) <= abs(end - target) { continue }
+            best = end
+        }
+        return best
     }
 
     // MARK: - Split-position search
 
     /// Returns an index into `text` at which to split. When `sentenceAware`,
-    /// prefers cutting AFTER a sentence terminator (`.`, `?`, `!`, `…`)
-    /// inside the safe zone (last ~30% of the cap). Falls back to a
-    /// whitespace cut, then a hard cut at `maxChars`.
+    /// prefers cutting AFTER a sentence terminator (ASCII `.?!…` or CJK
+    /// `。？！`) inside the wide safe zone (last ~60% of the cap), then after a
+    /// clause separator (`,;:` / `，、；：`) in the narrow zone. Falls back to a
+    /// whitespace cut, then a boundary between two CJK characters, then a
+    /// hard cut at `maxChars`.
     static func findSplitPosition(in text: String, maxChars: Int, sentenceAware: Bool) -> Int? {
-        let length = text.count
+        let chars = Array(text)
+        let length = chars.count
         guard length > maxChars else { return nil }
 
-        let safeFloor = max(maxChars * 7 / 10, 1)
+        // Two-tier safe zone. Sentence terminators get the WIDE window
+        // (last ~60% of the cap) because a completed sentence is by far
+        // the best cut in English, where sentences run long relative to
+        // CJK ones: preferring a later comma inside a narrow window over
+        // an earlier full stop cuts mid-sentence. Clause separators and
+        // the whitespace/CJK fallbacks keep the NARROW window (~30%) so
+        // bubbles don't collapse to tiny fragments.
+        let sentenceFloor = max(maxChars * 2 / 5, 1)
+        let fallbackFloor = max(maxChars * 7 / 10, 1)
         let upper = min(maxChars, length)
 
+        // ASCII `.` / `,` are only boundaries when followed by whitespace,
+        // a CJK char or end of text — `3.14` and `1,000` must not split.
+        // Full-width punctuation is always a boundary. A `.` that belongs
+        // to an abbreviation ("Mr. Smith") is never a boundary even
+        // though a space follows it. Closing quotes/brackets between the
+        // punctuation and the whitespace are looked through — the '.' in
+        // `"stop." then` IS a boundary.
+        func isPunctuationBoundary(_ i: Int) -> Bool {
+            if TranscriptText.isCJK(chars[i]) { return true }
+            if chars[i] == ".", TranscriptText.isAbbreviationDot(chars, at: i) {
+                return false
+            }
+            var j = i + 1
+            while j < length, TranscriptText.closingMarks.contains(chars[j]) {
+                j += 1
+            }
+            guard j < length else { return true }
+            let next = chars[j]
+            return next.isWhitespace || TranscriptText.isCJK(next)
+        }
+
+        // Cut AFTER the terminator plus any closing quotes / brackets that
+        // trail it, so a head never ends mid-quotation (`…"hello.` | `"…`).
+        func boundaryAfter(_ pos: Int) -> Int {
+            var end = pos + 1
+            while end < upper, TranscriptText.closingMarks.contains(chars[end]) {
+                end += 1
+            }
+            return end
+        }
+
         if sentenceAware {
-            let terminators: Set<Character> = [".", "?", "!", "…"]
-            if let pos = lastIndex(in: text, lower: safeFloor, upperExclusive: upper, where: { terminators.contains($0) }) {
+            if let pos = lastIndex(in: chars, lower: sentenceFloor, upperExclusive: upper, where: { i in
+                TranscriptText.sentenceTerminators.contains(chars[i]) && isPunctuationBoundary(i)
+            }) {
+                return boundaryAfter(pos)
+            }
+            if let pos = lastIndex(in: chars, lower: fallbackFloor, upperExclusive: upper, where: { i in
+                TranscriptText.clauseSeparators.contains(chars[i]) && isPunctuationBoundary(i)
+            }) {
                 return pos + 1
             }
         }
 
-        if let pos = lastIndex(in: text, lower: safeFloor, upperExclusive: upper, where: { $0.isWhitespace }) {
+        if let pos = lastIndex(in: chars, lower: fallbackFloor, upperExclusive: upper, where: { chars[$0].isWhitespace }) {
+            return pos + 1
+        }
+
+        // Chinese / Japanese have no spaces; any position right after a
+        // CJK character is a legal (if not ideal) break.
+        if let pos = lastIndex(in: chars, lower: fallbackFloor, upperExclusive: upper, where: { TranscriptText.isCJK(chars[$0]) }) {
             return pos + 1
         }
 
@@ -307,16 +573,15 @@ final class BubbleSplitter {
     }
 
     private static func lastIndex(
-        in text: String,
+        in chars: [Character],
         lower: Int,
         upperExclusive: Int,
-        where predicate: (Character) -> Bool
+        where predicate: (Int) -> Bool
     ) -> Int? {
-        guard lower < upperExclusive, upperExclusive <= text.count else { return nil }
+        guard lower < upperExclusive, upperExclusive <= chars.count else { return nil }
         var i = upperExclusive - 1
         while i >= lower {
-            let idx = text.index(text.startIndex, offsetBy: i)
-            if predicate(text[idx]) { return i }
+            if predicate(i) { return i }
             i -= 1
         }
         return nil

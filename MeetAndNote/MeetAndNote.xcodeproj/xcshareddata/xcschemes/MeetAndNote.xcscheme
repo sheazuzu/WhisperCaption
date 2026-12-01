@@ -49,6 +49,19 @@
                ReferencedContainer = "container:MeetAndNote.xcodeproj">
             </BuildableReference>
          </TestableReference>
+         <TestableReference skipped = "NO">
+            <BuildableReference
+               BuildableIdentifier = "primary"
+               BlueprintIdentifier = "34062F862FB7291D00734835"
+               BuildableName = "MeetAndNoteUITests.xctest"
+               BlueprintName = "MeetAndNoteUITests"
+               ReferencedContainer = "container:MeetAndNote.xcodeproj">
+            </BuildableReference>
+            <SelectedTests>
+               <Test Identifier = "MeetAndNoteUITests/testMinutesDraftAndMissingCredentials()">
+               </Test>
+            </SelectedTests>
+         </TestableReference>
       </Testables>
    </TestAction>
    <LaunchAction

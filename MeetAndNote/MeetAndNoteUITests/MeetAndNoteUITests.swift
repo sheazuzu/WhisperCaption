@@ -69,6 +69,29 @@ final class MeetAndNoteUITests: XCTestCase {
     }
 
     @MainActor
+    func testMinutesDraftAndMissingCredentials() throws {
+        let app = launchInFixtureMode()
+        defer { app.terminate() }
+        XCTAssertTrue(app.windows.firstMatch.waitForExistence(timeout: 30))
+        let summarize = app.buttons["minutes.open"]
+        XCTAssertTrue(summarize.waitForExistence(timeout: 5))
+        XCTAssertEqual(summarize.label, "Summarize")
+        summarize.click()
+        let client = app.textFields["minutes.client"]
+        XCTAssertTrue(client.waitForExistence(timeout: 10))
+        client.click()
+        client.typeText("Fixture customer")
+        let generate = app.buttons["minutes.prepare"]
+        XCTAssertTrue(generate.exists)
+        XCTAssertFalse(generate.isEnabled, "Fixture mode must never submit real cloud requests")
+        app.buttons["minutes.close"].click()
+        summarize.click()
+        XCTAssertTrue(client.waitForExistence(timeout: 10))
+        XCTAssertEqual(client.value as? String, "Fixture customer")
+        app.buttons["minutes.close"].click()
+    }
+
+    @MainActor
     func testLaunchPerformance() throws {
         // `XCTApplicationLaunchMetric` measures cold launch wall time.
         // We launch in fixture mode so the bootstrap cost includes

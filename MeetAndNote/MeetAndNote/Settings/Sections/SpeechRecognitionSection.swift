@@ -19,7 +19,7 @@ struct SpeechRecognitionSection: View {
 
             SettingsCard(
                 title: "Engine",
-                footer: "WhisperKit runs on-device (free, private). Deepgram Nova-3 streams to the cloud (<300 ms latency, multilingual). ElevenLabs Scribe v2 Realtime — 150 ms latency, 90+ languages. AssemblyAI Universal-Streaming — ~$0.15/h, English only. Soniox stt-rt-preview — ~$0.17/h, 60+ languages with per-token language detection (strongest for mixed-language speech). Changes apply on next Start."
+                footer: "WhisperKit runs on-device (free, private). Deepgram Nova-3 streams to the cloud (<300 ms latency, multilingual). ElevenLabs Scribe v2 Realtime — 150 ms latency, 90+ languages. AssemblyAI Universal-Streaming — ~$0.15/h, English only. Soniox stt-rt-v6 — ~$0.17/h, 60+ languages with per-token language detection and speaker diarization (strongest for mixed-language speech). Changes apply on next Start."
             ) {
                 HStack {
                     SettingsRowLabel(
@@ -80,6 +80,25 @@ struct SpeechRecognitionSection: View {
                     keyBinding: $store.sonioxAPIKey,
                     missingMessage: "Soniox key not set — engine won't start."
                 )
+            }
+
+            if store.transcriptionEngine.supportsDiarization {
+                SettingsCard(
+                    title: "Speaker identification",
+                    footer: "Asks the engine to label who is speaking: each bubble gets a colored \"Speaker 1 / Speaker 2 / …\" badge, and a speaker turn always starts a new bubble. Labels are engine-side diarization — they distinguish voices, they don't know real names. Copy all, ZIP export and meeting minutes include them. Applies on the next Start."
+                ) {
+                    HStack {
+                        SettingsRowLabel(
+                            title: "Label speakers (diarization)",
+                            subtitle: "Available on \(store.transcriptionEngine.displayName) — not supported by WhisperKit (on-device) or AssemblyAI streaming."
+                        )
+                        Spacer()
+                        Toggle("", isOn: $store.diarizeSpeakers)
+                            .toggleStyle(.switch)
+                            .controlSize(.mini)
+                            .labelsHidden()
+                    }
+                }
             }
 
             LanguageCard(stream: stream, engine: store.transcriptionEngine)

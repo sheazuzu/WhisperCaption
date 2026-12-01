@@ -48,10 +48,15 @@ actor ElevenLabsEngine: TranscriptionEngine {
     private let source: CaptionSource
     private let apiKey: String
     private let vocabularyHint: String
+    /// Request `diarize=true` so transcript words carry a `speaker_id`.
+    /// Off by default — adds server-side processing.
+    private let diarize: Bool
     private weak var settings: LanguageSettings?
 
     nonisolated let captions: AsyncStream<Caption>
+    nonisolated let events: AsyncStream<EngineEvent>
     private let captionContinuation: AsyncStream<Caption>.Continuation
+    private let eventContinuation: AsyncStream<EngineEvent>.Continuation
 
     private let webSocketFactory: WebSocketFactory
     private let httpClient: HTTPClient
@@ -107,6 +112,12 @@ actor ElevenLabsEngine: TranscriptionEngine {
     /// truncated to 0 on every committed_transcript message, capped at
     /// 60s of audio (~1.9MB) FIFO-style if the server stops committing.
     private var pendingAudio = Data()
+    /// How many leading bytes of `pendingAudio` have already been (re)sent
+    /// by the current replay — the tail beyond it can keep growing while
+    /// a replay `send` is still in flight. Mirrors Soniox's cursor;
+    /// without it, audio ingested during the replay window was buffered
+    /// but never sent, leaving a silent hole in the transcript.
+    private var replayOffset = 0
     private static let pendingAudioCapBytes = 60 * 16_000 * 2  // 60s @ 16kHz Int16
 
     /// Throttle for "send failed" log spam during the moment between socket
@@ -141,6 +152,7 @@ actor ElevenLabsEngine: TranscriptionEngine {
         source: CaptionSource,
         apiKey: String,
         vocabularyHint: String = "",
+        diarize: Bool = false,
         settings: LanguageSettings,
         webSocketFactory: WebSocketFactory? = nil,
         httpClient: HTTPClient? = nil,
@@ -150,6 +162,7 @@ actor ElevenLabsEngine: TranscriptionEngine {
         self.source = source
         self.apiKey = apiKey
         self.vocabularyHint = vocabularyHint
+        self.diarize = diarize
         self.settings = settings
         self.heartbeatInterval = heartbeatInterval
         self.heartbeatPongTimeout = heartbeatPongTimeout
@@ -171,6 +184,12 @@ actor ElevenLabsEngine: TranscriptionEngine {
             localContinuation = c
         }
         self.captionContinuation = localContinuation
+
+        var localEventContinuation: AsyncStream<EngineEvent>.Continuation!
+        self.events = AsyncStream(EngineEvent.self, bufferingPolicy: .unbounded) { c in
+            localEventContinuation = c
+        }
+        self.eventContinuation = localEventContinuation
     }
 
     func loadStateSnapshot() -> WhisperLoadState { loadState }
@@ -216,6 +235,7 @@ actor ElevenLabsEngine: TranscriptionEngine {
         currentCaptionId = nil
         phraseStartedAt = nil
         pendingAudio.removeAll(keepingCapacity: true)
+        replayOffset = 0
     }
 
     func close() {
@@ -231,12 +251,14 @@ actor ElevenLabsEngine: TranscriptionEngine {
         }
         task = nil
         pendingAudio.removeAll(keepingCapacity: false)
+        replayOffset = 0
         connectedAt = nil
         lastDisconnectReason = nil
         fastFlapCount = 0
         // ONLY place that closes the captions stream — receive errors
         // trigger reconnect, not stream termination.
         captionContinuation.finish()
+        eventContinuation.finish()
     }
 
     // MARK: - Connect
@@ -293,6 +315,11 @@ actor ElevenLabsEngine: TranscriptionEngine {
         for term in keyterms {
             items.append(URLQueryItem(name: "keyterms", value: term))
         }
+        if diarize {
+            // Speaker labels per word — folded into a caption-level
+            // majority speaker when a transcript message carries words.
+            items.append(URLQueryItem(name: "diarize", value: "true"))
+        }
         components.queryItems = items
         guard let url = components.url else {
             return .fatal("Internal: failed to build ElevenLabs URL")
@@ -348,6 +375,10 @@ actor ElevenLabsEngine: TranscriptionEngine {
                 connState = .connected
                 log.info("elevenlabs reconnected after attempt \(attempt + 1) (delay≈\(String(format: "%.1f", delay))s)")
                 startHeartbeat()
+                // New server-side session → diarization numbering
+                // restarts. Let the coordinator reset the speaker
+                // namespace and mark the boundary in the timeline.
+                eventContinuation.yield(.streamResumed)
                 return
             case .fatal(let msg):
                 log.error("elevenlabs reconnect fatal: \(msg, privacy: .public)")
@@ -453,7 +484,7 @@ actor ElevenLabsEngine: TranscriptionEngine {
             if http.statusCode == 401 {
                 let detail = serverDetail ?? "the API key was rejected"
                 return .failure(TokenError(
-                    message: "ElevenLabs rejected the API key (HTTP 401): \(detail). Go to elevenlabs.io → API Keys and generate a new key that has Speech-to-Text permission, then paste it in Settings → Speech Recognition.",
+                    message: "ElevenLabs rejected the API key (HTTP 401): \(detail). Open Settings → Speech Recognition and paste a new key with Speech-to-Text permission from elevenlabs.io → API Keys.",
                     fatal: true
                 ))
             }
@@ -533,8 +564,16 @@ actor ElevenLabsEngine: TranscriptionEngine {
         // we'll replay this from flushPendingAudio on reconnect.
         pendingAudio.append(pcm)
         if pendingAudio.count > Self.pendingAudioCapBytes {
-            let excess = pendingAudio.count - Self.pendingAudioCapBytes
+            // Trim in one large cut instead of a per-chunk slide: once the
+            // buffer sits at the cap, the old removeFirst(excess ≈ 320 B)
+            // copied the remaining ~1.9 MB on EVERY ingest — up to ~100
+            // chunks/s whenever the server stops committing (pure silence
+            // sends no committed_transcript at all). A half-cap cut
+            // amortizes to O(1) per byte and the buffer stays within
+            // 30–60 s.
+            let excess = pendingAudio.count - Self.pendingAudioCapBytes / 2
             pendingAudio.removeFirst(excess)
+            replayOffset = max(0, replayOffset - excess)
         }
 
         // Only attempt to send when we believe the socket is alive.
@@ -554,20 +593,33 @@ actor ElevenLabsEngine: TranscriptionEngine {
         }
     }
 
-    /// Replay un-committed audio after a fresh socket is open. Sends the
-    /// whole tail buffer as one envelope — the 60s cap of ~1.9MB fits well
-    /// under any reasonable WS frame limit.
+    /// Replay un-committed audio after a fresh socket is open. Audio
+    /// keeps arriving (and appending to `pendingAudio`) while each send
+    /// is in flight, so the loop re-checks the cursor after every send:
+    /// the old single-snapshot flush dropped whatever was ingested
+    /// between the snapshot and `connState = .connected`, which the
+    /// server never saw — a silent hole in the transcript. Each send is
+    /// one input_audio_chunk envelope (the 60s cap of ~1.9MB fits well
+    /// under any reasonable WS frame limit).
     private func flushPendingAudio(generation g: Int) async {
-        guard g == generation, let task else { return }
-        guard !pendingAudio.isEmpty else { return }
-        let bytes = pendingAudio.count
-        guard let payload = Self.makeChunkEnvelope(pcm: pendingAudio) else { return }
-        do {
-            try await task.send(payload)
-            log.info("elevenlabs replayed \(bytes) bytes of pending audio after reconnect")
-        } catch {
-            log.error("elevenlabs replay failed: \(error.localizedDescription, privacy: .public)")
-            // Don't clear pendingAudio — next reconnect will try again.
+        // Always start from the head of the buffer: while connected,
+        // everything in `pendingAudio` was already sent once, and the
+        // replay's job is to re-send the whole un-acked tail on the NEW
+        // socket (a stale cursor from an earlier flush would skip it).
+        replayOffset = 0
+        while g == generation, let task {
+            guard replayOffset < pendingAudio.count else { return }
+            let pcm = Data(pendingAudio.dropFirst(replayOffset))
+            replayOffset = pendingAudio.count
+            guard let payload = Self.makeChunkEnvelope(pcm: pcm) else { return }
+            do {
+                try await task.send(payload)
+                log.info("elevenlabs replayed \(pcm.count) bytes of pending audio after reconnect")
+            } catch {
+                log.error("elevenlabs replay failed: \(error.localizedDescription, privacy: .public)")
+                // Don't clear pendingAudio — next reconnect will try again.
+                return
+            }
         }
     }
 
@@ -624,6 +676,30 @@ actor ElevenLabsEngine: TranscriptionEngine {
         let message_type: String?
         let text: String?
         let language_code: String?
+        /// Present when diarize=true — transcript messages may carry
+        /// per-word speaker labels. Optional both ways so non-diarized
+        /// messages (and older API revisions) keep decoding.
+        let words: [ELWord]?
+    }
+
+    private struct ELWord: Decodable {
+        let text: String?
+        let word: String?
+        let speaker_id: Int?
+    }
+
+    /// Caption-level speaker for a diarized message: the speaker whose
+    /// words cover the most characters. nil when the message carries no
+    /// usable word list.
+    private static func majoritySpeaker(of words: [ELWord]?) -> Int? {
+        guard let words, !words.isEmpty else { return nil }
+        var tally: [Int: Int] = [:]
+        for word in words {
+            guard let speaker = word.speaker_id else { continue }
+            let label = word.text ?? word.word ?? ""
+            tally[speaker, default: 0] += max(label.count, 1)
+        }
+        return tally.max { $0.value < $1.value }?.key
     }
 
     private func parseAndEmit(json: String) async {
@@ -635,6 +711,18 @@ actor ElevenLabsEngine: TranscriptionEngine {
             return
         }
         let type = decoded.message_type ?? ""
+
+        // Server has acknowledged everything up to this point. Drop the
+        // tail buffer so we don't replay already-transcribed audio on the
+        // next reconnect. BEFORE the empty-text guard: a commit with no
+        // text is exactly the "speaker went silent" case, and skipping
+        // the clear let the buffer grow to its 60 s cap, after which
+        // every ingest paid an O(cap) removeFirst copy.
+        if type == "committed_transcript" || type == "committed_transcript_with_timestamps" {
+            pendingAudio.removeAll(keepingCapacity: true)
+            replayOffset = 0
+        }
+
         let text = (decoded.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
 
@@ -644,10 +732,6 @@ actor ElevenLabsEngine: TranscriptionEngine {
             isFinal = false
         case "committed_transcript", "committed_transcript_with_timestamps":
             isFinal = true
-            // Server has acknowledged everything up to this point. Drop
-            // the tail buffer so we don't replay already-transcribed audio
-            // on the next reconnect.
-            pendingAudio.removeAll(keepingCapacity: true)
         default:
             return
         }
@@ -692,7 +776,8 @@ actor ElevenLabsEngine: TranscriptionEngine {
             language: detected,
             isFinal: isFinal,
             startedAt: started,
-            updatedAt: Date()
+            updatedAt: Date(),
+            speaker: Self.majoritySpeaker(of: decoded.words)
         )
         captionContinuation.yield(caption)
 

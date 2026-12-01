@@ -1,12 +1,10 @@
 import AppKit
 import Foundation
 
-/// Single registry of every "HUD" (in the broad sense — every window
-/// the app owns: CC HUD, Main HUD, Settings HUD). Each entry declares:
+/// Registry of the CC HUD and Main HUD. Each entry declares:
 ///
 ///  * Defaults (opacity, always-on-top, on-all-spaces)
-///  * Slider bounds for opacity (per-HUD floor — Settings floors at 0.40
-///    so the user can never lock themselves out)
+///  * Slider bounds for opacity
 ///  * `NSWindow.Level` to apply when "Always on top" is ON (`.floating`
 ///    for ordinary windows, `.overlayWindow` for HUD panels)
 ///  * `OpacityStrategy` — who owns the visible alpha (window-level alpha,
@@ -62,8 +60,6 @@ struct HUDDescriptor: Identifiable, Sendable {
     // MARK: Window identification
 
     /// Predicate used by every controller to find this HUD's NSWindow.
-    /// A closure (not a flat identifier) because the Settings scene's
-    /// identifier is SwiftUI-generated and needs substring matching.
     let matches: @MainActor @Sendable (NSWindow) -> Bool
 
     // MARK: Window chrome
@@ -89,8 +85,8 @@ extension HUDDescriptor {
         /// skip this window or the two writers fight.
         case external
         /// SwiftUI body paints its own background opacity (e.g. CC HUD's
-        /// `Color.black.opacity(...)` plate). Window stays fully opaque
-        /// at the NSWindow level; opacity is a property of the rendered
+        /// theme-aware plate). Window stays fully opaque at the NSWindow
+        /// level; opacity is a property of the rendered
         /// content. `WindowOpacityController` MUST skip the window.
         case selfPainted
     }
@@ -103,7 +99,7 @@ extension HUDDescriptor {
     /// Every HUD known to the app, in the order they appear in
     /// Settings → Windows. Add new entries here; the rest of the app
     /// (Settings UI, persistence, controllers) reads from this array.
-    static let all: [HUDDescriptor] = [ccHUD, mainHUD, settingsHUD]
+    static let all: [HUDDescriptor] = [ccHUD, mainHUD]
 
     /// Lookup by id. nil if the id is unknown — callers should treat
     /// that as "this is a window we don't manage" and skip.
@@ -124,10 +120,9 @@ extension HUDDescriptor {
 extension HUDDescriptor {
 
     /// CC HUD — NSPanel docked to the bottom of the active display.
-    /// Opacity is painted by SwiftUI on a solid-black plate
-    /// (`Color.black.opacity(...)`), NOT on the window alpha — text on
-    /// top stays fully opaque even at low background opacity. Range
-    /// floors at 0.20 to keep the strip visible.
+    /// Opacity is painted by SwiftUI on a theme-aware background, NOT
+    /// on the window alpha — text stays opaque at low background opacity.
+    /// Range floors at 0.20 to keep the strip visible.
     static let ccHUD = HUDDescriptor(
         id: "cc",
         displayName: "CC HUD",
@@ -156,27 +151,6 @@ extension HUDDescriptor {
         supportsShowOnAllSpaces: false,
         defaultShowOnAllSpaces: false,
         matches: { $0.identifier?.rawValue == HUDDescriptor.mainHUDWindowIdentifierRaw },
-        allowsMinimize: false
-    )
-
-    /// Settings HUD — the SwiftUI Settings scene. Floored at 0.40 as a
-    /// hard safety net: even fully cranked down the user can still see
-    /// the slider that controls everything else.
-    static let settingsHUD = HUDDescriptor(
-        id: "settings",
-        displayName: "Settings HUD",
-        defaultOpacity: 1.0,
-        opacityRange: 0.40 ... 1.0,
-        opacityStrategy: .windowAlpha,
-        defaultAlwaysOnTop: false,
-        alwaysOnTopLevel: .floating,
-        supportsShowOnAllSpaces: false,
-        defaultShowOnAllSpaces: false,
-        matches: { window in
-            let raw = window.identifier?.rawValue ?? ""
-            return raw.contains("com_apple_SwiftUI_Settings")
-                || raw.contains("NSPreferencesPanel")
-        },
         allowsMinimize: false
     )
 

@@ -150,7 +150,6 @@ struct HotkeyDescriptor: Codable, Equatable, Sendable {
     /// Every shortcut ships unbound by default. Users opt-in from
     /// Settings → Hotkeys. App Intent / Shortcuts triggers always work
     /// regardless of whether a global hotkey is also set.
-    static let defaultScreenshot      = HotkeyDescriptor.empty
     static let defaultMainHUDToggle   = HotkeyDescriptor.empty
     static let defaultCCHUDToggle     = HotkeyDescriptor.empty
 }

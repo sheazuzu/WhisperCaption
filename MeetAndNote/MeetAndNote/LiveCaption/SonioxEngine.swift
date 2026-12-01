@@ -1,7 +1,7 @@
 import Foundation
 import OSLog
 
-/// Cloud transcription via Soniox stt-rt-preview over WebSocket. One
+/// Cloud transcription via Soniox stt-rt-v6 over WebSocket. One
 /// engine instance = one logical stream that survives any number of
 /// socket disconnects: socket dies → open new socket, re-send config,
 /// replay un-finalised audio, keep going. Consumer sees a single
@@ -38,15 +38,13 @@ import OSLog
 ///     a reconnect doesn't replay already-finalized words, start a
 ///     fresh utterance id.
 ///
-/// Reconnect strategy: identical pattern to ElevenLabs/AssemblyAI —
-/// tail audio buffer, exponential backoff with jitter, heartbeat PING,
-/// generation counter for zombie task safety, and fast-flap detection
-/// (3 consecutive sockets dying inside 2s of handshake → surface
-/// `.failed(...)` with the server's reason so the HUD stops showing
-/// "Waiting for audio" forever).
+/// Reconnect strategy: tail audio buffer, exponential backoff with jitter,
+/// application keepalive plus heartbeat PING, and generation isolation.
+/// Recoverable server errors retry without ending the caption stream;
+/// authentication, billing and invalid configuration still surface as failures.
 actor SonioxEngine: TranscriptionEngine {
 
-    /// stt-rt-preview supports 60+ languages with per-token detection.
+    /// stt-rt-v6 supports 60+ languages with per-token detection.
     /// We expose the full set we have `Language` cases for; anything
     /// outside falls through to the engine's auto-detect.
     static let supportedLanguages: [Language] = Language.allCases
@@ -56,10 +54,15 @@ actor SonioxEngine: TranscriptionEngine {
     private let source: CaptionSource
     private let apiKey: String
     private let vocabularyHint: String
+    /// Request `enable_speaker_diarization` in the session config so
+    /// tokens carry a `speaker` field. Off by default.
+    private let diarize: Bool
     private weak var settings: LanguageSettings?
 
     nonisolated let captions: AsyncStream<Caption>
+    nonisolated let events: AsyncStream<EngineEvent>
     private let captionContinuation: AsyncStream<Caption>.Continuation
+    private let eventContinuation: AsyncStream<EngineEvent>.Continuation
 
     private let webSocketFactory: WebSocketFactory
     private var task: WebSocketTransport?
@@ -81,6 +84,14 @@ actor SonioxEngine: TranscriptionEngine {
     private var finalizedPrefix: String = ""
     private var livePartial: String = ""
 
+    /// Diarization speaker of the utterance currently being emitted
+    /// (0-based, from token `speaker` fields). nil while diarization is
+    /// off or until the first labelled token of an utterance arrives.
+    /// A change mid-stream is treated as a turn boundary: the running
+    /// utterance commits as final and the next caption opens under the
+    /// new speaker.
+    private var currentSpeaker: Int?
+
     /// Snapshot of the last non-empty `composedText` we actually emitted
     /// in this utterance. Needed because Soniox will sometimes send the
     /// `<end>` marker in a frame that no longer contains the preceding
@@ -99,6 +110,7 @@ actor SonioxEngine: TranscriptionEngine {
 
     private enum ConnState {
         case idle
+        case connecting
         case connected
         case reconnecting
         case closed
@@ -113,27 +125,24 @@ actor SonioxEngine: TranscriptionEngine {
 
     private var lastSendErrorLogAt: Date?
 
-    /// Fast-flap bookkeeping — see ElevenLabsEngine for the full
-    /// rationale. Three consecutive sockets dying inside 2s of
-    /// handshake elevates the next outcome to `.failed(...)`.
     private var connectedAt: Date?
-    private var lastDisconnectReason: String?
-    private var fastFlapCount: Int = 0
-    private static let fastFlapWindowSeconds: TimeInterval = 2.0
-    private static let fastFlapLimit: Int = 3
+    private var reconnectAttempt = 0
+    private var replayOffset = 0
 
     init(
         source: CaptionSource,
         apiKey: String,
         vocabularyHint: String = "",
+        diarize: Bool = false,
         settings: LanguageSettings,
         webSocketFactory: WebSocketFactory? = nil,
-        heartbeatInterval: TimeInterval = 20,
+        heartbeatInterval: TimeInterval = 5,
         heartbeatPongTimeout: TimeInterval = 10
     ) {
         self.source = source
         self.apiKey = apiKey
         self.vocabularyHint = vocabularyHint
+        self.diarize = diarize
         self.settings = settings
         self.heartbeatInterval = heartbeatInterval
         self.heartbeatPongTimeout = heartbeatPongTimeout
@@ -153,6 +162,12 @@ actor SonioxEngine: TranscriptionEngine {
             localContinuation = c
         }
         self.captionContinuation = localContinuation
+
+        var localEventContinuation: AsyncStream<EngineEvent>.Continuation!
+        self.events = AsyncStream(EngineEvent.self, bufferingPolicy: .unbounded) { c in
+            localEventContinuation = c
+        }
+        self.eventContinuation = localEventContinuation
     }
 
     func loadStateSnapshot() -> WhisperLoadState { loadState }
@@ -170,17 +185,17 @@ actor SonioxEngine: TranscriptionEngine {
         loadState = .loading(progress: 0, message: "Connecting to Soniox…")
 
         let outcome = await connectOnce()
+        guard connState != .closed else { return }
+        guard !Task.isCancelled else { close(); return }
         switch outcome {
         case .success:
-            connState = .connected
             loadState = .ready
-            startHeartbeat()
+            activateConnection()
         case .fatal(let message):
             loadState = .failed(message)
-            connState = .closed
+            close()
         case .transient(let message):
-            log.error("soniox initial connect transient: \(message, privacy: .public); reconnecting…")
-            lastDisconnectReason = message
+            log.error("soniox initial connect transient: \(message, privacy: .private); reconnecting…")
             loadState = .ready
             connState = .reconnecting
             startReconnectLoop()
@@ -194,11 +209,14 @@ actor SonioxEngine: TranscriptionEngine {
         livePartial = ""
         lastEmittedText = ""
         currentUtteranceLanguage = nil
+        currentSpeaker = nil
         pendingAudio.removeAll(keepingCapacity: true)
+        replayOffset = 0
     }
 
     func close() {
         connState = .closed
+        generation &+= 1
         receiveLoop?.cancel()
         receiveLoop = nil
         heartbeatLoop?.cancel()
@@ -219,9 +237,10 @@ actor SonioxEngine: TranscriptionEngine {
         lastEmittedText = ""
         currentUtteranceLanguage = nil
         connectedAt = nil
-        lastDisconnectReason = nil
-        fastFlapCount = 0
+        reconnectAttempt = 0
+        replayOffset = 0
         captionContinuation.finish()
+        eventContinuation.finish()
     }
 
     // MARK: - Connect
@@ -233,50 +252,78 @@ actor SonioxEngine: TranscriptionEngine {
     }
 
     private func connectOnce() async -> ConnectOutcome {
+        guard connState != .closed, !Task.isCancelled else { return .transient("Connection cancelled") }
         guard let url = URL(string: "wss://stt-rt.soniox.com/transcribe-websocket") else {
             return .fatal("Internal: failed to build Soniox URL")
         }
-
-        // Read language selection on MainActor hop.
+        connState = .connecting
+        generation &+= 1
+        let myGen = generation
         let settingsRef = self.settings
         let selected: Set<Language> = await MainActor.run {
             settingsRef?.selectedLanguages ?? [.en]
         }
+        guard myGen == generation, connState != .closed, !Task.isCancelled else {
+            return .transient("Connection cancelled")
+        }
 
-        generation &+= 1
-        let myGen = generation
-
-        let newTask = webSocketFactory.open(url: url, protocols: [])
+        // Subprotocol-based auth: Soniox accepts the key via
+        // `Authorization: Bearer <key>` (stripped by URLSessionWebSocketTask)
+        // or via the WebSocket protocols list — exactly `soniox-api-key`
+        // plus the key. The `api_key` field in the start request is
+        // deprecated (connections relying on it alone are refused from
+        // 15 Jan 2027); we keep sending it too during the transition,
+        // which is allowed as long as it matches the connection key.
+        let newTask = webSocketFactory.open(url: url, protocols: ["soniox-api-key", apiKey])
         self.task = newTask
-        self.connectedAt = Date()
-
-        // Soniox auth happens in the first frame, not the handshake.
-        // Build the config JSON and send immediately. If the key is
-        // bad, the server closes the socket milliseconds after — the
-        // fast-flap detector picks that up.
+        let watchdog = Task { [weak self] in
+            do {
+                try await Task.sleep(for: .seconds(30))
+            } catch { return }
+            await self?.connectionTimedOut(generation: myGen)
+        }
+        defer { watchdog.cancel() }
         let configJSON = Self.buildConfigJSON(
             apiKey: apiKey,
             selectedLanguages: selected,
-            vocabularyHint: vocabularyHint
+            vocabularyHint: vocabularyHint,
+            diarize: diarize
         )
         do {
             try await newTask.send(configJSON)
+            try Task.checkCancellation()
+            guard myGen == generation, connState != .closed else { throw CancellationError() }
+            finalizedPrefix = ""
+            livePartial = ""
+            try await flushPendingAudio(generation: myGen)
+            try Task.checkCancellation()
+            guard myGen == generation, connState != .closed else { throw CancellationError() }
         } catch {
-            // Couldn't even send the config — surface as transient so
-            // the reconnect loop kicks in with backoff.
-            return .transient("failed to send Soniox config: \(error.localizedDescription)")
+            newTask.cancel(closeCode: .abnormalClosure, reason: nil)
+            if myGen == generation { self.task = nil }
+            return .transient("failed to initialize Soniox connection: \(error.localizedDescription)")
         }
 
         let langsLabel = selected.map(\.rawValue).sorted().joined(separator: "+")
-        log.info("soniox websocket opened: source=\(self.source.rawValue, privacy: .public) langs=\(langsLabel, privacy: .public) gen=\(myGen)")
+        log.info("soniox websocket opened: source=\(self.source.rawValue, privacy: .public) langs=\(langsLabel, privacy: .public) diarize=\(self.diarize) gen=\(myGen)")
+        return .success
+    }
 
+    private func connectionTimedOut(generation g: Int) {
+        guard g == generation, connState == .connecting else { return }
+        generation &+= 1
+        task?.cancel(closeCode: .abnormalClosure, reason: nil)
+        task = nil
+    }
+
+    private func activateConnection() {
+        connState = .connected
+        connectedAt = Date()
+        let myGen = generation
         receiveLoop = Task { [weak self] in
             await self?.runReceiveLoop(generation: myGen)
         }
-
-        await flushPendingAudio(generation: myGen)
-
-        return .success
+        startHeartbeat()
     }
 
     /// Build the Soniox session config as a JSON string. Called once
@@ -286,7 +333,8 @@ actor SonioxEngine: TranscriptionEngine {
     private nonisolated static func buildConfigJSON(
         apiKey: String,
         selectedLanguages: Set<Language>,
-        vocabularyHint: String
+        vocabularyHint: String,
+        diarize: Bool
     ) -> String {
         // Build language_hints only when the user restricted to a
         // subset. Omitting the field entirely means "detect anything".
@@ -304,7 +352,7 @@ actor SonioxEngine: TranscriptionEngine {
 
         var config: [String: Any] = [
             "api_key": apiKey,
-            "model": "stt-rt-preview",
+            "model": "stt-rt-v6",
             "audio_format": "pcm_s16le",
             "sample_rate": 16_000,
             "num_channels": 1,
@@ -317,6 +365,12 @@ actor SonioxEngine: TranscriptionEngine {
             // isFinal and clear pendingAudio.
             "enable_endpoint_detection": true,
         ]
+        if diarize {
+            // Token-level speaker labels — each token in the result
+            // frames gains a `speaker` field ("0", "1", …). Speaker
+            // turns become caption boundaries downstream.
+            config["enable_speaker_diarization"] = true
+        }
         if let hints, !hints.isEmpty {
             config["language_hints"] = hints
         }
@@ -325,13 +379,17 @@ actor SonioxEngine: TranscriptionEngine {
         }
 
         // JSONSerialization gives us the shape the server expects.
-        if let data = try? JSONSerialization.data(withJSONObject: config),
+        // `.sortedKeys` makes the wire format deterministic — dictionary
+        // hash ordering otherwise varies between calls, which broke the
+        // "same config on every (re)connect" test on string equality
+        // (and makes log diffs unreadable).
+        if let data = try? JSONSerialization.data(withJSONObject: config, options: [.sortedKeys]),
            let str = String(data: data, encoding: .utf8) {
             return str
         }
         // Fallback — minimum viable config so handshake doesn't
         // deadlock if something exotic goes wrong with serialization.
-        return "{\"api_key\":\"\(apiKey)\",\"model\":\"stt-rt-preview\",\"audio_format\":\"pcm_s16le\",\"sample_rate\":16000,\"num_channels\":1}"
+        return "{\"api_key\":\"\(apiKey)\",\"model\":\"stt-rt-v6\",\"audio_format\":\"pcm_s16le\",\"sample_rate\":16000,\"num_channels\":1}"
     }
 
     // MARK: - Reconnect
@@ -344,39 +402,35 @@ actor SonioxEngine: TranscriptionEngine {
     }
 
     private func runReconnectLoop() async {
-        var attempt = 0
         while !Task.isCancelled {
-            if connState != .reconnecting { return }
-            let delay = Self.backoffDelay(attempt: attempt)
-            try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
-            if connState != .reconnecting { return }
-
+            guard connState == .reconnecting else { return }
+            let delay = Self.backoffDelay(attempt: reconnectAttempt)
+            do {
+                try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+            } catch {
+                return
+            }
+            guard connState == .reconnecting, !Task.isCancelled else { return }
+            reconnectAttempt = min(reconnectAttempt + 1, 4)
             let outcome = await connectOnce()
+            guard connState != .closed else { return }
+            guard !Task.isCancelled else { close(); return }
             switch outcome {
             case .success:
-                connState = .connected
-                log.info("soniox reconnected after attempt \(attempt + 1) (delay≈\(String(format: "%.1f", delay))s)")
-                startHeartbeat()
+                activateConnection()
+                log.info("soniox reconnected (delay≈\(String(format: "%.1f", delay))s)")
+                // New server-side session → diarization numbering
+                // restarts. Let the coordinator reset the speaker
+                // namespace and mark the boundary in the timeline.
+                eventContinuation.yield(.streamResumed)
                 return
             case .fatal(let msg):
-                log.error("soniox reconnect fatal: \(msg, privacy: .public)")
                 loadState = .failed(msg)
-                connState = .closed
+                close()
                 return
             case .transient(let msg):
-                attempt += 1
-                lastDisconnectReason = msg
-                if attempt == 1 || attempt % 5 == 0 {
-                    log.error("soniox reconnect attempt \(attempt) failed: \(msg, privacy: .public)")
-                }
-                if fastFlapCount >= Self.fastFlapLimit {
-                    let detail = lastDisconnectReason ?? msg
-                    let composed = "Soniox kept closing the connection right after each handshake (\(fastFlapCount) fast disconnects). This usually means the API key is wrong/expired, the account has no credit, or the model `stt-rt-preview` isn't available on your plan. Server said: \(detail)"
-                    log.error("soniox fast-flap limit reached: \(composed, privacy: .public)")
-                    loadState = .failed(composed)
-                    connState = .closed
-                    return
-                }
+                connState = .reconnecting
+                log.error("soniox reconnect failed: \(msg, privacy: .private)")
             }
         }
     }
@@ -389,18 +443,13 @@ actor SonioxEngine: TranscriptionEngine {
 
     private func triggerReconnect(reason: String) {
         guard connState == .connected else { return }
-        log.error("soniox disconnected: \(reason, privacy: .public); reconnecting…")
-        if let openedAt = connectedAt {
-            let liveFor = Date().timeIntervalSince(openedAt)
-            if liveFor < Self.fastFlapWindowSeconds {
-                fastFlapCount += 1
-            } else {
-                fastFlapCount = 0
-            }
+        log.error("soniox disconnected: \(reason, privacy: .private); reconnecting…")
+        if let openedAt = connectedAt, Date().timeIntervalSince(openedAt) >= 60 {
+            reconnectAttempt = 0
         }
         connectedAt = nil
-        lastDisconnectReason = reason
         connState = .reconnecting
+        generation &+= 1
         receiveLoop?.cancel()
         receiveLoop = nil
         heartbeatLoop?.cancel()
@@ -422,14 +471,23 @@ actor SonioxEngine: TranscriptionEngine {
 
         pendingAudio.append(pcm)
         if pendingAudio.count > Self.pendingAudioCapBytes {
-            let excess = pendingAudio.count - Self.pendingAudioCapBytes
+            // Batch-trim (one half-cap cut) instead of a per-chunk slide:
+            // at the cap the old removeFirst(excess ≈ 320 B) copied the
+            // remaining ~1.9 MB on EVERY ingest — up to ~100 chunks/s
+            // whenever the server stops finalizing (pure silence sends
+            // no <end> at all). Amortized O(1) per byte; the buffer
+            // stays within 30–60 s.
+            let excess = pendingAudio.count - Self.pendingAudioCapBytes / 2
             pendingAudio.removeFirst(excess)
+            replayOffset = max(0, replayOffset - excess)
         }
 
         guard connState == .connected, let task else { return }
+        let myGen = generation
         do {
             try await task.send(pcm)
         } catch {
+            guard myGen == generation, !Task.isCancelled else { return }
             let now = Date()
             if lastSendErrorLogAt.map({ now.timeIntervalSince($0) >= 1.0 }) ?? true {
                 log.error("soniox send failed: \(error.localizedDescription, privacy: .public)")
@@ -439,15 +497,16 @@ actor SonioxEngine: TranscriptionEngine {
         }
     }
 
-    private func flushPendingAudio(generation g: Int) async {
-        guard g == generation, let task else { return }
-        guard !pendingAudio.isEmpty else { return }
-        let bytes = pendingAudio.count
-        do {
-            try await task.send(pendingAudio)
-            log.info("soniox replayed \(bytes) bytes of pending audio after reconnect")
-        } catch {
-            log.error("soniox replay failed: \(error.localizedDescription, privacy: .public)")
+    private func flushPendingAudio(generation g: Int) async throws {
+        replayOffset = 0
+        while replayOffset < pendingAudio.count {
+            try Task.checkCancellation()
+            guard g == generation, connState != .closed, let task else { throw CancellationError() }
+            let audio = Data(pendingAudio.dropFirst(replayOffset))
+            replayOffset = pendingAudio.count
+            try await task.send(audio)
+            guard g == generation, connState != .closed else { throw CancellationError() }
+            log.info("soniox replayed \(audio.count) bytes of pending audio after reconnect")
         }
     }
 
@@ -480,10 +539,10 @@ actor SonioxEngine: TranscriptionEngine {
         guard g == generation else { return }
         switch message {
         case .string(let text):
-            await parseAndEmit(json: text)
+            await parseAndEmit(json: text, generation: g)
         case .data(let data):
             if let s = String(data: data, encoding: .utf8) {
-                await parseAndEmit(json: s)
+                await parseAndEmit(json: s, generation: g)
             }
         }
     }
@@ -493,6 +552,7 @@ actor SonioxEngine: TranscriptionEngine {
     private struct SonioxMessage: Decodable {
         let tokens: [SonioxToken]?
         let error_code: Int?
+        let error_type: String?
         let error_message: String?
         /// Server-sent "finished" marker: Soniox sometimes sends an
         /// empty JSON `{"finished":true}` as graceful close. We don't
@@ -504,11 +564,29 @@ actor SonioxEngine: TranscriptionEngine {
         let text: String?
         let is_final: Bool?
         let language: String?
-        /// Reserved: Soniox returns `speaker` when diarization is on.
-        /// We intentionally don't request diarization so this will be
-        /// nil, but keeping the field prevents future JSON parse
-        /// breakage when the API adds it unconditionally.
+        /// Speaker label — present only when the session was configured
+        /// with `enable_speaker_diarization`. The docs specify 1-based
+        /// strings ("1", "2", …); the decoder also tolerates a raw JSON
+        /// number so a server-side type change can't drop whole frames.
         let speaker: String?
+
+        private enum CodingKeys: String, CodingKey {
+            case text, is_final, language, speaker
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            text = try c.decodeIfPresent(String.self, forKey: .text)
+            is_final = try c.decodeIfPresent(Bool.self, forKey: .is_final)
+            language = try c.decodeIfPresent(String.self, forKey: .language)
+            if let s = try? c.decodeIfPresent(String.self, forKey: .speaker) {
+                speaker = s
+            } else if let i = try? c.decodeIfPresent(Int.self, forKey: .speaker) {
+                speaker = String(i)
+            } else {
+                speaker = nil
+            }
+        }
     }
 
     /// Soniox's special end-of-utterance token. When this appears with
@@ -516,7 +594,15 @@ actor SonioxEngine: TranscriptionEngine {
     /// final caption and reset for the next utterance.
     private static let endOfUtteranceMarker = "<end>"
 
-    private func parseAndEmit(json: String) async {
+    private nonisolated static func isRecoverableServerError(code: Int, type: String?) -> Bool {
+        if let type {
+            return ["request_timeout", "max_duration_reached", "limit_exceeded",
+                    "max_concurrent_connections_reached", "internal_error", "service_unavailable"].contains(type)
+        }
+        return [408, 413, 429, 500, 503].contains(code)
+    }
+
+    private func parseAndEmit(json: String, generation g: Int) async {
         // Dump raw frame for post-mortem of Soniox protocol quirks.
         // debug-level: off by default in Release, visible via
         //   log stream --predicate 'subsystem=="com.sheazuzu.MeetAndNote" AND category=="SonioxEngine"' --level debug
@@ -531,16 +617,15 @@ actor SonioxEngine: TranscriptionEngine {
             return
         }
 
-        // Server-side error frame. Surface the message immediately
-        // instead of letting it hide behind "Waiting for audio".
         if let code = decoded.error_code {
             let msg = decoded.error_message ?? "unknown error"
-            log.error("soniox server error \(code): \(msg, privacy: .public)")
-            loadState = .failed("Soniox server error \(code): \(msg)")
-            connState = .closed
-            if let t = task { t.cancel(closeCode: .abnormalClosure, reason: nil) }
-            task = nil
-            captionContinuation.finish()
+            if Self.isRecoverableServerError(code: code, type: decoded.error_type) {
+                triggerReconnect(reason: "Soniox server error \(code): \(msg)")
+            } else {
+                log.error("soniox server error \(code): \(msg, privacy: .private)")
+                loadState = .failed("Soniox server error \(code): \(msg)")
+                close()
+            }
             return
         }
 
@@ -578,6 +663,10 @@ actor SonioxEngine: TranscriptionEngine {
         var newLiveSnapshot = ""
         var sawEndMarker = false
         var frameLanguage: Language? = nil
+        /// Speaker of the most recent labelled token in this frame —
+        /// tokens arrive chronologically, so the last one is what the
+        /// live tail is being attributed to right now.
+        var frameSpeaker: Int? = nil
 
         for tok in tokens {
             guard let text = tok.text, !text.isEmpty else { continue }
@@ -593,12 +682,50 @@ actor SonioxEngine: TranscriptionEngine {
                let lang = Self.language(fromCode: langCode) {
                 frameLanguage = lang
             }
+            if let raw = tok.speaker, let n = Int(raw) {
+                // Soniox labels speakers from "1" (1-based strings, per
+                // the official docs examples); normalize to the 0-based
+                // convention shared with Deepgram/ElevenLabs so badges,
+                // colors and exports line up across engines.
+                frameSpeaker = max(0, n - 1)
+            }
 
             if tok.is_final == true {
                 incomingFinalDelta += text
             } else {
                 newLiveSnapshot += text
             }
+        }
+
+        // --- Speaker turn change (diarization) ---
+        // The trailing token now belongs to someone else: commit what
+        // the old speaker said as a final caption, reset the utterance
+        // accumulator, and let this frame's tokens start a fresh
+        // utterance under the new speaker. This runs BEFORE the update
+        // rules apply — the incoming delta belongs to the new speaker.
+        // Guarded on `currentCaptionId != nil` so utterances the
+        // language filter never displayed aren't resurrected here.
+        if let newSpeaker = frameSpeaker, let oldSpeaker = currentSpeaker,
+           newSpeaker != oldSpeaker, let commitId = currentCaptionId {
+            let commitText = (finalizedPrefix + livePartial)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if !commitText.isEmpty {
+                captionContinuation.yield(Caption(
+                    id: commitId,
+                    source: source,
+                    text: commitText,
+                    language: currentUtteranceLanguage,
+                    isFinal: true,
+                    startedAt: phraseStartedAt ?? Date(),
+                    updatedAt: Date(),
+                    speaker: oldSpeaker
+                ))
+                log.debug("soniox speaker turn: commit \"\(commitText, privacy: .private)\" speaker=\(oldSpeaker) → \(newSpeaker)")
+            }
+            resetUtteranceAccumulator()
+        }
+        if let newSpeaker = frameSpeaker {
+            currentSpeaker = newSpeaker
         }
 
         // Apply the two different update rules:
@@ -650,6 +777,7 @@ actor SonioxEngine: TranscriptionEngine {
         let accepted: Bool = await MainActor.run {
             settingsRef?.accepts(detected) ?? true
         }
+        guard g == generation, connState == .connected, !Task.isCancelled else { return }
         if !accepted {
             if sawEndMarker {
                 pendingAudio.removeAll(keepingCapacity: true)
@@ -673,7 +801,8 @@ actor SonioxEngine: TranscriptionEngine {
             language: detected,
             isFinal: isFinal,
             startedAt: started,
-            updatedAt: Date()
+            updatedAt: Date(),
+            speaker: currentSpeaker
         )
         log.debug("soniox emit: isFinal=\(isFinal) id=\(id.uuidString, privacy: .public) text=\"\(textToEmit, privacy: .private)\"")
         captionContinuation.yield(caption)
@@ -701,6 +830,9 @@ actor SonioxEngine: TranscriptionEngine {
         livePartial = ""
         currentUtteranceLanguage = nil
         lastEmittedText = ""
+        // Next utterance re-attributes its speaker from its first
+        // labelled token.
+        currentSpeaker = nil
     }
 
     // MARK: - Heartbeat
@@ -722,24 +854,29 @@ actor SonioxEngine: TranscriptionEngine {
     private func sendHeartbeat(generation g: Int) async {
         guard g == generation, connState == .connected, let task else { return }
         let timeout = heartbeatPongTimeout
-        let alive = await withTaskGroup(of: Bool.self) { group -> Bool in
-            group.addTask {
-                let err = await task.sendPing()
-                return err == nil
-            }
-            group.addTask {
-                try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
-                return false
-            }
-            let first = await group.next() ?? false
-            group.cancelAll()
-            return first
+        let watchdog = Task { [weak self] in
+            do {
+                try await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
+            } catch { return }
+            await self?.heartbeatTimedOut(generation: g)
         }
-        if !alive {
-            if connState == .connected, g == generation {
-                triggerReconnect(reason: "heartbeat timeout")
-            }
+        defer { watchdog.cancel() }
+        do {
+            try await task.send("{\"type\":\"keepalive\"}")
+        } catch {
+            guard g == generation, !Task.isCancelled else { return }
+            triggerReconnect(reason: "keepalive send failed: \(error.localizedDescription)")
+            return
         }
+        guard g == generation, connState == .connected, !Task.isCancelled else { return }
+        let error = await task.sendPing()
+        guard g == generation, connState == .connected, !Task.isCancelled else { return }
+        if error != nil { triggerReconnect(reason: "heartbeat failed") }
+    }
+
+    private func heartbeatTimedOut(generation g: Int) {
+        guard g == generation, connState == .connected else { return }
+        triggerReconnect(reason: "heartbeat timeout")
     }
 
     // MARK: - Helpers

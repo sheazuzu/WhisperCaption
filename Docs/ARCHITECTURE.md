@@ -177,7 +177,7 @@ protocol TranscriptionEngine: Actor {
 
 | 引擎 | 位置 | 特点 |
 |------|------|------|
-| `WhisperEngine` | `LiveCaption/WhisperEngine.swift` | 本地 WhisperKit，完全离线；一个 source 一个实例，双实例并行解码 |
+| `WhisperEngine` | `LiveCaption/WhisperEngine.swift` | 本地 WhisperKit，完全离线；一个 source 一个实例，通过 `WhisperKitPool` 共享同一份模型（内存减半），解码跨源串行 |
 | `DeepgramEngine` | `LiveCaption/DeepgramEngine.swift` | WebSocket 流式；预检 API key；自动重连 + 心跳 |
 | `ElevenLabsEngine` | `LiveCaption/ElevenLabsEngine.swift` | 先换 single-use token，再建 WebSocket；自动重连 + 心跳 |
 

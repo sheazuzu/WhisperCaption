@@ -1,21 +1,8 @@
 import SwiftUI
 
-/// Per-window settings auto-generated from the `HUDDescriptor` registry.
-/// One card per HUD (Main, Settings). CC HUD has its own dedicated
-/// section so the same `WindowCard` is reused there. Each card exposes:
-///   * Opacity slider (range = `descriptor.opacityRange`, percent label)
-///   * Always-on-top toggle
-///   * Show-on-all-Spaces toggle — rendered ONLY when the descriptor
-///     declares `supportsShowOnAllSpaces == true` (NSPanel-based HUDs).
-///     Honest UI: ordinary windows can't fully participate in dedicated
-///     fullscreen Spaces, so we don't pretend.
-///
-/// Above the per-HUD cards sits the GLOBAL "Hide from screen capture"
-/// toggle — one flag that applies to every window. Lives here (not in
-/// Privacy) so every window-visibility control is in one place.
+/// Main HUD window settings. CC HUD has its own dedicated section.
 struct WindowsSection: View {
 
-    @Environment(SettingsStore.self) private var store
     private let descriptor = SettingsCategoryID.windows.descriptor
 
     var body: some View {
@@ -34,7 +21,7 @@ struct WindowsSection: View {
 // MARK: - Per-HUD card
 
 /// One card with opacity slider + always-on-top toggle + (conditional)
-/// show-on-all-spaces toggle. Used both here (Main / Settings HUDs) and
+/// show-on-all-spaces toggle. Used both here (Main HUD) and
 /// from `CCHUDSection` for the CC HUD descriptor.
 struct WindowCard: View {
 
@@ -104,11 +91,9 @@ struct WindowCard: View {
     private var footer: String? {
         switch hud.id {
         case "cc":
-            return "CC HUD paints its own background — opacity affects the black plate behind the captions; text always stays fully legible regardless of the slider."
+            return "CC HUD follows the app theme. Opacity affects only the background behind the captions; text stays opaque."
         case "main":
             return "Main HUD is the two-column captions chat. Opacity floors at 20% so it never becomes completely invisible."
-        case "settings":
-            return "Settings stays this window even when transparent. The slider floors at 40% so you can always read it — there's no other way back."
         default:
             return nil
         }

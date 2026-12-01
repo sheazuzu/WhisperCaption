@@ -321,15 +321,12 @@ private struct AboutDiagnosticsCard: View {
 
     var body: some View {
         SettingsCard(
-            title: "Diagnostics",
-            footer: "Logs use the OSLog subsystem `com.sheazuzu.MeetAndNote`. Inspect them in Console.app or via `log show --predicate 'subsystem == \"com.sheazuzu.MeetAndNote\"' --info --debug --last 5m`."
+            title: "Diagnostics / 诊断",
+            footer: "OSLog subsystem: com.sheazuzu.MeetAndNote"
         ) {
-            HStack {
-                SettingsRowLabel(
-                    title: "Reveal logs in Console",
-                    subtitle: "Opens Console.app for inspection of MeetAndNote's log entries."
-                )
-                Spacer()
+            VStack(alignment: .leading, spacing: 16) {
+                DiagnosticControls()
+                Divider()
                 Button("Open Console") {
                     NSWorkspace.shared.open(URL(fileURLWithPath: "/System/Applications/Utilities/Console.app"))
                 }

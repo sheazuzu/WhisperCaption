@@ -50,10 +50,15 @@ actor DeepgramEngine: TranscriptionEngine {
     private let source: CaptionSource
     private let apiKey: String
     private let vocabularyHint: String
+    /// Request `diarize=true` so words carry a `speaker` index. Off by
+    /// default — costs extra processing on Deepgram's side.
+    private let diarize: Bool
     private weak var settings: LanguageSettings?
 
     nonisolated let captions: AsyncStream<Caption>
+    nonisolated let events: AsyncStream<EngineEvent>
     private let captionContinuation: AsyncStream<Caption>.Continuation
+    private let eventContinuation: AsyncStream<EngineEvent>.Continuation
 
     private let webSocketFactory: WebSocketFactory
     private let httpClient: HTTPClient
@@ -98,6 +103,12 @@ actor DeepgramEngine: TranscriptionEngine {
     /// Capped at 60s (~1.9MB) FIFO to defend against memory bloat if
     /// Deepgram stops finalizing for some reason.
     private var pendingAudio = Data()
+    /// How many leading bytes of `pendingAudio` have already been (re)sent
+    /// by the current replay — the tail beyond it can keep growing while
+    /// a replay `send` is still in flight. Mirrors Soniox's cursor;
+    /// without it, audio ingested during the replay window was buffered
+    /// but never sent, leaving a silent hole in the transcript.
+    private var replayOffset = 0
     private static let pendingAudioCapBytes = 60 * 16_000 * 2
 
     private var lastSendErrorLogAt: Date?
@@ -106,6 +117,7 @@ actor DeepgramEngine: TranscriptionEngine {
         source: CaptionSource,
         apiKey: String,
         vocabularyHint: String = "",
+        diarize: Bool = false,
         settings: LanguageSettings,
         webSocketFactory: WebSocketFactory? = nil,
         httpClient: HTTPClient? = nil,
@@ -115,6 +127,7 @@ actor DeepgramEngine: TranscriptionEngine {
         self.source = source
         self.apiKey = apiKey
         self.vocabularyHint = vocabularyHint
+        self.diarize = diarize
         self.settings = settings
         self.heartbeatInterval = heartbeatInterval
         self.heartbeatPongTimeout = heartbeatPongTimeout
@@ -136,6 +149,12 @@ actor DeepgramEngine: TranscriptionEngine {
             localContinuation = c
         }
         self.captionContinuation = localContinuation
+
+        var localEventContinuation: AsyncStream<EngineEvent>.Continuation!
+        self.events = AsyncStream(EngineEvent.self, bufferingPolicy: .unbounded) { c in
+            localEventContinuation = c
+        }
+        self.eventContinuation = localEventContinuation
     }
 
     func loadStateSnapshot() -> WhisperLoadState { loadState }
@@ -183,6 +202,7 @@ actor DeepgramEngine: TranscriptionEngine {
         currentCaptionId = nil
         phraseStartedAt = nil
         pendingAudio.removeAll(keepingCapacity: true)
+        replayOffset = 0
     }
 
     func close() {
@@ -203,7 +223,9 @@ actor DeepgramEngine: TranscriptionEngine {
         }
         task = nil
         pendingAudio.removeAll(keepingCapacity: false)
+        replayOffset = 0
         captionContinuation.finish()
+        eventContinuation.finish()
     }
 
     // MARK: - Pre-flight
@@ -268,6 +290,12 @@ actor DeepgramEngine: TranscriptionEngine {
         for term in keyterms {
             items.append(URLQueryItem(name: "keyterm", value: term))
         }
+        if diarize {
+            // Word-level speaker labels; each word in alternatives[].words
+            // gains a 0-based `speaker` field we fold into a caption-level
+            // majority speaker downstream.
+            items.append(URLQueryItem(name: "diarize", value: "true"))
+        }
         components.queryItems = items
         guard let url = components.url else {
             return .fatal("Internal: failed to build Deepgram URL")
@@ -315,6 +343,10 @@ actor DeepgramEngine: TranscriptionEngine {
                 connState = .connected
                 log.info("deepgram reconnected after attempt \(attempt + 1) (delay≈\(String(format: "%.1f", delay))s)")
                 startHeartbeat()
+                // New server-side session → diarization numbering
+                // restarts. Let the coordinator reset the speaker
+                // namespace and mark the boundary in the timeline.
+                eventContinuation.yield(.streamResumed)
                 return
             case .fatal(let msg):
                 log.error("deepgram reconnect fatal: \(msg, privacy: .public)")
@@ -361,8 +393,15 @@ actor DeepgramEngine: TranscriptionEngine {
 
         pendingAudio.append(pcm)
         if pendingAudio.count > Self.pendingAudioCapBytes {
-            let excess = pendingAudio.count - Self.pendingAudioCapBytes
+            // Trim in one large cut instead of a per-chunk slide: once the
+            // buffer sits at the cap, the old removeFirst(excess ≈ 320 B)
+            // copied the remaining ~1.9 MB on EVERY ingest — up to ~100
+            // chunks/s whenever the server stops finalizing (pure silence
+            // sends no `is_final` at all). A half-cap cut amortizes to
+            // O(1) per byte and the buffer stays within 30–60 s.
+            let excess = pendingAudio.count - Self.pendingAudioCapBytes / 2
             pendingAudio.removeFirst(excess)
+            replayOffset = max(0, replayOffset - excess)
         }
 
         guard connState == .connected, let task else { return }
@@ -378,15 +417,29 @@ actor DeepgramEngine: TranscriptionEngine {
         }
     }
 
+    /// Replay the un-finalized tail onto a freshly opened socket. Audio
+    /// keeps arriving (and appending to `pendingAudio`) while each send
+    /// is in flight, so the loop re-checks the cursor after every send:
+    /// the old single-snapshot flush dropped whatever was ingested
+    /// between the snapshot and `connState = .connected`, which the
+    /// server never saw — a silent hole in the transcript.
     private func flushPendingAudio(generation g: Int) async {
-        guard g == generation, let task else { return }
-        guard !pendingAudio.isEmpty else { return }
-        let bytes = pendingAudio.count
-        do {
-            try await task.send(pendingAudio)
-            log.info("deepgram replayed \(bytes) bytes of pending audio after reconnect")
-        } catch {
-            log.error("deepgram replay failed: \(error.localizedDescription, privacy: .public)")
+        // Always start from the head of the buffer: while connected,
+        // everything in `pendingAudio` was already sent once, and the
+        // replay's job is to re-send the whole un-acked tail on the NEW
+        // socket (a stale cursor from an earlier flush would skip it).
+        replayOffset = 0
+        while g == generation, let task {
+            guard replayOffset < pendingAudio.count else { return }
+            let audio = Data(pendingAudio.dropFirst(replayOffset))
+            replayOffset = pendingAudio.count
+            do {
+                try await task.send(audio)
+                log.info("deepgram replayed \(audio.count) bytes of pending audio after reconnect")
+            } catch {
+                log.error("deepgram replay failed: \(error.localizedDescription, privacy: .public)")
+                return
+            }
         }
     }
 
@@ -445,6 +498,27 @@ actor DeepgramEngine: TranscriptionEngine {
         let transcript: String?
         let confidence: Double?
         let languages: [String]?
+        /// Present when diarize=true — every word carries a 0-based
+        /// `speaker` index.
+        let words: [DGWord]?
+    }
+
+    private struct DGWord: Decodable {
+        let word: String?
+        let speaker: Int?
+    }
+
+    /// Caption-level speaker for a diarized result: the speaker whose
+    /// words cover the most characters (majority by text volume, so a
+    /// trailing one-word interruption doesn't flip the whole bubble).
+    private static func majoritySpeaker(of words: [DGWord]?) -> Int? {
+        guard let words, !words.isEmpty else { return nil }
+        var tally: [Int: Int] = [:]
+        for word in words {
+            guard let speaker = word.speaker else { continue }
+            tally[speaker, default: 0] += max((word.word ?? "").count, 1)
+        }
+        return tally.max { $0.value < $1.value }?.key
     }
 
     private func parseAndEmit(json: String) async {
@@ -457,6 +531,19 @@ actor DeepgramEngine: TranscriptionEngine {
         }
         guard decoded.type == "Results" else { return }
         guard let alt = decoded.channel?.alternatives?.first else { return }
+
+        // Server has finalized the phrase — drop tail buffer so the next
+        // reconnect doesn't replay already-transcribed audio. This must
+        // happen BEFORE the empty-transcript guard below: a final with
+        // no text is exactly the "speaker went silent" case, and
+        // skipping the clear let the buffer grow to its 60 s cap, after
+        // which every ingest paid an O(cap) removeFirst copy.
+        let isFinal = decoded.isFinal ?? false
+        if isFinal {
+            pendingAudio.removeAll(keepingCapacity: true)
+            replayOffset = 0
+        }
+
         let text = (alt.transcript ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
 
@@ -478,13 +565,6 @@ actor DeepgramEngine: TranscriptionEngine {
         }
         if !accepted { return }
 
-        let isFinal = decoded.isFinal ?? false
-        if isFinal {
-            // Server has finalized the phrase — drop tail buffer so the
-            // next reconnect doesn't replay already-transcribed audio.
-            pendingAudio.removeAll(keepingCapacity: true)
-        }
-
         let id = currentCaptionId ?? UUID()
         if currentCaptionId == nil {
             currentCaptionId = id
@@ -499,7 +579,8 @@ actor DeepgramEngine: TranscriptionEngine {
             language: detected,
             isFinal: isFinal,
             startedAt: started,
-            updatedAt: Date()
+            updatedAt: Date(),
+            speaker: Self.majoritySpeaker(of: alt.words)
         )
         captionContinuation.yield(caption)
 

@@ -30,6 +30,10 @@ nonisolated final class MicCapture: @unchecked Sendable {
     private var isRunning = false
     private var emitCount: Int = 0
     private var inputSink: AVAudioSinkNode?
+    /// Registered on first `start()`; fires when AVAudioEngine restarts
+    /// itself after a device change (headset plugged/unplugged, AirPods
+    /// connect, default input switched). Removed in `deinit`.
+    private var configChangeObserver: NSObjectProtocol?
 
     let events: AsyncStream<MicCaptureEvent>
 
@@ -68,52 +72,7 @@ nonisolated final class MicCapture: @unchecked Sendable {
             // no longer present (headset unplugged, Bluetooth disconnected),
             // we fall back to the system default instead of failing — the
             // VU would otherwise sit dead at zero with no explanation.
-            if let uid = preferredInputUID, !uid.isEmpty {
-                if let deviceID = AudioDevices.deviceID(forUID: uid, direction: .input),
-                   let inputAU = input.audioUnit {
-                    var dev = deviceID
-                    let err = AudioUnitSetProperty(
-                        inputAU,
-                        kAudioOutputUnitProperty_CurrentDevice,
-                        kAudioUnitScope_Global,
-                        0,
-                        &dev,
-                        UInt32(MemoryLayout<AudioDeviceID>.size)
-                    )
-                    if err != noErr {
-                        log.error("could not set mic device to \(uid, privacy: .public) (err=\(err)) — falling back to system default")
-                    } else {
-                        let transport = AudioDevices.transportType(for: deviceID)
-                        let kind: String
-                        if AudioDevices.isBluetooth(transport) {
-                            kind = "bluetooth"
-                        } else if transport == kAudioDeviceTransportTypeBuiltIn {
-                            kind = "builtin"
-                        } else if transport == kAudioDeviceTransportTypeUSB {
-                            kind = "usb"
-                        } else {
-                            kind = "transport=\(transport)"
-                        }
-                        log.info("mic pinned to user-selected device: \(uid, privacy: .public) [\(kind, privacy: .public)]")
-                    }
-                } else {
-                    // User's remembered pick is gone (unplugged / disconnected).
-                    // Leave `preferredInputUID` cached so the next start can
-                    // re-apply it if the device comes back, but let this run
-                    // use whatever macOS currently considers default.
-                    log.info("mic preferred device \(uid, privacy: .public) not present — using system default")
-                }
-            } else {
-                // No pinned device → follow system default. Log which device
-                // that resolves to so unexpected sources (e.g. a virtual
-                // audio driver) are visible in the logs.
-                if let defID = AudioDevices.defaultDeviceID(for: .input) {
-                    let transport = AudioDevices.transportType(for: defID)
-                    log.info("mic following system default (device id=\(defID), transport=\(transport))")
-                } else {
-                    log.info("mic following system default (no default resolved)")
-                }
-            }
+            pinInputDevice(input)
 
             // Voice processing on macOS 26 produces a 3-channel input that
             // appears to silently break tap delivery on some devices.
@@ -150,32 +109,8 @@ nonisolated final class MicCapture: @unchecked Sendable {
             // forward input to flush.
             self.converter = conv
 
-            let cont = self.continuation
-            let tapLog = self.log
-            var tapCallCount = 0
-            input.installTap(
-                onBus: 0,
-                bufferSize: 4096,
-                format: tapFormat
-            ) { [weak self] buffer, _ in
-                tapCallCount += 1
-                if tapCallCount == 1 {
-                    tapLog.info("mic TAP first call: frames=\(buffer.frameLength) format=\(buffer.format)")
-                }
-                guard let self else { return }
-                self.convertAndEmit(buffer: buffer, converter: conv, target: targetFormat, continuation: cont)
-            }
-
-            // Without a node connected downstream of inputNode, AVAudioEngine
-            // on macOS keeps the input HAL bus dormant: `engine.start()` returns
-            // success, the tap is installed, but its callback never fires.
-            // A no-op AVAudioSinkNode anchors the graph so the engine engages
-            // the HAL input. The sink swallows samples and produces no output
-            // (no speaker feedback).
-            let sink = AVAudioSinkNode { _, _, _ in noErr }
-            engine.attach(sink)
-            engine.connect(input, to: sink, format: tapFormat)
-            self.inputSink = sink
+            installTap(input: input, tapFormat: tapFormat, converter: conv, target: targetFormat)
+            connectSink(input: input, tapFormat: tapFormat)
 
             engine.prepare()
             do {
@@ -186,6 +121,185 @@ nonisolated final class MicCapture: @unchecked Sendable {
                 input.removeTap(onBus: 0)
                 throw MicCaptureError.engineStartFailed(underlying: error)
             }
+
+            // Register once: the engine stops itself and posts
+            // `.AVAudioEngineConfigurationChange` whenever the input
+            // device topology changes. Without this, a mid-session
+            // headset switch left the tap silent until the next Start.
+            installConfigurationChangeObserver()
+        }
+    }
+
+    // MARK: - Device pinning
+
+    /// Must run on stateQueue. Applies the user's pinned input device if
+    /// it is (still) present; otherwise lets the engine follow the system
+    /// default — so headset switches reroute us automatically instead of
+    /// pinning whatever was default at launch.
+    private func pinInputDevice(_ input: AVAudioInputNode) {
+        if let uid = preferredInputUID, !uid.isEmpty {
+            if let deviceID = AudioDevices.deviceID(forUID: uid, direction: .input),
+               let inputAU = input.audioUnit {
+                var dev = deviceID
+                let err = AudioUnitSetProperty(
+                    inputAU,
+                    kAudioOutputUnitProperty_CurrentDevice,
+                    kAudioUnitScope_Global,
+                    0,
+                    &dev,
+                    UInt32(MemoryLayout<AudioDeviceID>.size)
+                )
+                if err != noErr {
+                    log.error("could not set mic device to \(uid, privacy: .public) (err=\(err)) — falling back to system default")
+                } else {
+                    let transport = AudioDevices.transportType(for: deviceID)
+                    let kind: String
+                    if AudioDevices.isBluetooth(transport) {
+                        kind = "bluetooth"
+                    } else if transport == kAudioDeviceTransportTypeBuiltIn {
+                        kind = "builtin"
+                    } else if transport == kAudioDeviceTransportTypeUSB {
+                        kind = "usb"
+                    } else {
+                        kind = "transport=\(transport)"
+                    }
+                    log.info("mic pinned to user-selected device: \(uid, privacy: .public) [\(kind, privacy: .public)]")
+                }
+            } else {
+                // User's remembered pick is gone (unplugged / disconnected).
+                // Leave `preferredInputUID` cached so the next start can
+                // re-apply it if the device comes back, but let this run
+                // use whatever macOS currently considers default.
+                log.info("mic preferred device \(uid, privacy: .public) not present — using system default")
+            }
+        } else {
+            // No pinned device → follow system default. Log which device
+            // that resolves to so unexpected sources (e.g. a virtual
+            // audio driver) are visible in the logs.
+            if let defID = AudioDevices.defaultDeviceID(for: .input) {
+                let transport = AudioDevices.transportType(for: defID)
+                log.info("mic following system default (device id=\(defID), transport=\(transport))")
+            } else {
+                log.info("mic following system default (no default resolved)")
+            }
+        }
+    }
+
+    // MARK: - Tap / sink plumbing
+
+    /// Must run on stateQueue. Installs the PCM tap with the given
+    /// converter wiring; shared by `start()` and the
+    /// configuration-change rebuild so both paths produce identical
+    /// plumbing.
+    private func installTap(
+        input: AVAudioInputNode,
+        tapFormat: AVAudioFormat,
+        converter: AVAudioConverter,
+        target: AVAudioFormat
+    ) {
+        let cont = continuation
+        let tapLog = log
+        var tapCallCount = 0
+        input.installTap(
+            onBus: 0,
+            bufferSize: 4096,
+            format: tapFormat
+        ) { [weak self] buffer, _ in
+            tapCallCount += 1
+            if tapCallCount == 1 {
+                tapLog.info("mic TAP first call: frames=\(buffer.frameLength) format=\(buffer.format)")
+            }
+            guard let self else { return }
+            self.convertAndEmit(buffer: buffer, converter: converter, target: target, continuation: cont)
+        }
+    }
+
+    /// Must run on stateQueue. Without a node connected downstream of
+    /// inputNode, AVAudioEngine on macOS keeps the input HAL bus dormant:
+    /// `engine.start()` returns success, the tap is installed, but its
+    /// callback never fires. A no-op AVAudioSinkNode anchors the graph so
+    /// the engine engages the HAL input. The sink swallows samples and
+    /// produces no output (no speaker feedback). Reuses the already
+    /// attached sink on rebuild instead of piling up new nodes.
+    private func connectSink(input: AVAudioInputNode, tapFormat: AVAudioFormat) {
+        if let sink = inputSink {
+            engine.connect(input, to: sink, format: tapFormat)
+        } else {
+            let sink = AVAudioSinkNode { _, _, _ in noErr }
+            engine.attach(sink)
+            engine.connect(input, to: sink, format: tapFormat)
+            inputSink = sink
+        }
+    }
+
+    // MARK: - Configuration changes (device hot-switch)
+
+    /// Registered once from `start()`. The notification arrives on an
+    /// arbitrary thread; the handler hops onto stateQueue.
+    private func installConfigurationChangeObserver() {
+        guard configChangeObserver == nil else { return }
+        configChangeObserver = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange,
+            object: engine,
+            queue: nil
+        ) { [weak self] _ in
+            self?.handleConfigurationChange()
+        }
+        log.info("mic configuration-change observer installed")
+    }
+
+    private func handleConfigurationChange() {
+        // async (not sync): the notifier thread should never block on our
+        // engine restart. A change racing Stop simply no-ops via the
+        // isRunning re-check inside.
+        stateQueue.async { [weak self] in
+            guard let self else { return }
+            self.rebuildAfterConfigurationChange()
+        }
+    }
+
+    /// AVAudioEngine stopped itself because the input topology changed
+    /// (default device switched, headset plugged/unplugged, AirPods
+    /// connected). The old tap + converter were built for the departed
+    /// device's format — rebuild both so capture keeps following the
+    /// system default mid-session instead of going silently dead until
+    /// the next Start. Must run on stateQueue.
+    private func rebuildAfterConfigurationChange() {
+        guard isRunning else { return }
+        let input = engine.inputNode
+        log.info("mic engine configuration change — rebuilding tap")
+
+        // Take the engine down before touching formats / connections.
+        input.removeTap(onBus: 0)
+        engine.stop()
+        engine.disconnectNodeOutput(input, bus: 0)
+
+        // The user's pinned device may be the one that just (re)appeared.
+        pinInputDevice(input)
+
+        let tapFormat = input.outputFormat(forBus: 0)
+        log.info("mic new tap format after configuration change = \(tapFormat)")
+
+        guard let targetFormat = AVAudioFormat(
+            commonFormat: .pcmFormatFloat32,
+            sampleRate: 16_000,
+            channels: 1,
+            interleaved: false
+        ), let conv = AVAudioConverter(from: tapFormat, to: targetFormat) else {
+            continuation?.yield(.error(.converterUnavailable))
+            return
+        }
+        self.converter = conv
+
+        installTap(input: input, tapFormat: tapFormat, converter: conv, target: targetFormat)
+        connectSink(input: input, tapFormat: tapFormat)
+
+        engine.prepare()
+        do {
+            try engine.start()
+            log.info("mic tap rebuilt after configuration change")
+        } catch {
+            continuation?.yield(.error(.engineStartFailed(underlying: error)))
         }
     }
 
@@ -206,6 +320,9 @@ nonisolated final class MicCapture: @unchecked Sendable {
 
     deinit {
         stop()
+        if let observer = configChangeObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
     }
 
     // MARK: - Conversion

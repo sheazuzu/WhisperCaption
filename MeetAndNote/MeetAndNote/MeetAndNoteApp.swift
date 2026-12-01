@@ -1,6 +1,5 @@
 import SwiftUI
 import AppKit
-import OSLog
 
 /// The `NSApplicationDelegate` owns every app-wide singleton. Living
 /// here (rather than `@State` on the `App` struct) means initialisation
@@ -21,6 +20,12 @@ final class MeetAndNoteAppDelegate: NSObject, NSApplicationDelegate {
     /// store at a temp fixture directory via the `-WCFixtureHistoryDir`
     /// launch argument without touching the user's real history.
     let history  = MeetAndNoteAppDelegate.makeHistory()
+    @ObservationIgnored lazy var minutes: MinutesCoordinator = {
+        let isFixture = ProcessInfo.processInfo.arguments.contains("-WCFixtureUIMode")
+        return MinutesCoordinator(stream: stream, history: history, credentials: { provider in
+            !isFixture && !MinutesCredentials.resolve(provider).isEmpty
+        })
+    }()
 
     /// Picks the history store. When `-WCFixtureHistoryDir <path>` is on
     /// the launch arguments (UI test fixture mode) the store points at
@@ -88,7 +93,14 @@ final class MeetAndNoteAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        let os = ProcessInfo.processInfo.operatingSystemVersion
+        Log.diagnostics.record(.appStarted, metrics: [.osMajor: os.majorVersion, .osMinor: os.minorVersion, .osPatch: os.patchVersion])
         bootstrap()
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        Log.diagnostics.record(.appStopped)
+        Log.diagnostics.shutdown()
     }
 
     private func bootstrap() {
@@ -105,7 +117,6 @@ final class MeetAndNoteAppDelegate: NSObject, NSApplicationDelegate {
         ccHUDController   = CCHUDController(stream: stream, store: settings)
         hotkeyCoordinator = HotkeyCoordinator(
             store: settings,
-            stream: stream,
             ccHUD: ccHUDController!
         )
         translator = CaptionTranslator(stream: stream, settings: settings)
@@ -116,9 +127,6 @@ final class MeetAndNoteAppDelegate: NSObject, NSApplicationDelegate {
         menuBar = MenuBarController(stream: stream, settings: settings)
         menuBar?.ccHUDAction = { [weak hotkeyCoordinator] in
             hotkeyCoordinator?.handleCCHUDToggle()
-        }
-        menuBar?.screenshotAction = { [weak hotkeyCoordinator] in
-            hotkeyCoordinator?.handleScreenshot()
         }
         // `mainHUDAction` is wired by `OpenMainHUDBridge` inside the
         // Main HUD's WindowGroup body — needs SwiftUI's
@@ -152,14 +160,9 @@ struct MeetAndNoteApp: App {
                 .environment(appDelegate.settings)
                 .environment(appDelegate.stream)
                 .environment(appDelegate.history)
+                .environment(appDelegate.minutes)
                 .environment(\.captionTranslator, appDelegate.translator)
-                // Theme + accent. Live-tracked through SettingsStore so the
-                // Main HUD reacts to Appearance changes the same way the
-                // Settings window does. `Color.accentColor` inside ContentView
-                // (including any bubble whose color is set to `Match accent`)
-                // resolves through this `.tint(...)`.
                 .preferredColorScheme(appDelegate.settings.appearance.colorScheme)
-                .tint(appDelegate.settings.accentColor.color)
                 .background {
                     // Translation framework bridge — mounted whenever
                     // the WindowGroup body renders. Auto-translate keeps
@@ -180,6 +183,7 @@ struct MeetAndNoteApp: App {
                     .environment(appDelegate.settings)
                     .environment(appDelegate.history)
                     .environment(appDelegate.stream)
+                    .environment(appDelegate.minutes)
                     .environment(cc)
             } else {
                 ProgressView()
@@ -187,7 +191,6 @@ struct MeetAndNoteApp: App {
             }
         }
         .windowResizability(.contentMinSize)
-        .windowToolbarStyle(.unifiedCompact)
     }
 }
 
@@ -271,69 +274,36 @@ final class HotkeyCoordinator {
 
     private let manager = HotkeyManager()
     private weak var store: SettingsStore?
-    private weak var stream: CaptionStream?
     private weak var ccHUD: CCHUDController?
 
     init(
         store: SettingsStore,
-        stream: CaptionStream,
         ccHUD: CCHUDController
     ) {
         self.store = store
-        self.stream = stream
         self.ccHUD = ccHUD
 
         // Publish callbacks for App Intents so Shortcuts / `shortcuts run` /
         // Stream Deck reach the same code path as the local hot keys.
-        IntentActions.shared.screenshot     = { [weak self] in self?.handleScreenshot() }
         IntentActions.shared.toggleMainHUD  = { [weak self] in self?.handleMainHUDToggle() }
         IntentActions.shared.toggleCCHUD    = { [weak self] in self?.handleCCHUDToggle() }
-        IntentActions.shared.setOpacity = { [weak self] target, percent in
-            self?.handleSetOpacity(target: target, percent: percent)
-        }
         applyAndObserve()
-    }
-
-    /// Receives a window target + 0...100 from `SetWindowOpacityIntent`,
-    /// normalises into the target HUD's legal opacity range, and writes
-    /// through the store.
-    private func handleSetOpacity(target: WindowOpacityTarget, percent: Int) {
-        guard let store else { return }
-        let hud: HUDDescriptor = target == .main ? .mainHUD : .ccHUD
-        let normalized = WindowOpacityController.clampOpacity(Double(percent) / 100.0, for: hud)
-        store.setOpacity(normalized, for: hud)
     }
 
     private func applyAndObserve() {
         guard let store else { return }
-        registerScreenshot(descriptor: store.screenshotHotkey)
         registerMainHUDToggle(descriptor: store.mainHUDToggleHotkey)
         registerCCHUDToggle(descriptor: store.ccHUDToggleHotkey)
 
         // Observation framework: re-runs the closure once per change to
         // any of the read properties. We re-arm tracking after each fire.
         withObservationTracking {
-            _ = store.screenshotHotkey
             _ = store.mainHUDToggleHotkey
             _ = store.ccHUDToggleHotkey
         } onChange: { [weak self] in
             Task { @MainActor [weak self] in
                 self?.applyAndObserve()
             }
-        }
-    }
-
-    private func registerScreenshot(descriptor: HotkeyDescriptor) {
-        guard !descriptor.isEmpty else {
-            manager.unregister(id: "screenshot")
-            return
-        }
-        do {
-            try manager.register(id: "screenshot", descriptor: descriptor) { [weak self] in
-                self?.handleScreenshot()
-            }
-        } catch {
-            showAlert(title: "Couldn't bind Take Screenshot", message: error.localizedDescription)
         }
     }
 
@@ -376,35 +346,6 @@ final class HotkeyCoordinator {
 
     func handleCCHUDToggle() {
         ccHUD?.toggle()
-    }
-
-    func handleScreenshot() {
-        let target = store?.screenshotTarget ?? .systemDefault
-        guard let stream else { return }
-        Task {
-            let result = await ScreenshotCapture.capture(target: target)
-            switch result {
-            case .success(let png):
-                let label = Self.screenshotLabel(target: target)
-                stream.appendScreenshot(pngData: png, label: label)
-            case .failure(let error):
-                Log.App.error("screenshot failed: \(error.localizedDescription, privacy: .public)")
-            }
-        }
-    }
-
-    private static func screenshotLabel(target: ScreenshotTarget) -> String {
-        let time = Date().formatted(date: .omitted, time: .standard)
-        switch target {
-        case .systemDefault:
-            return "Snapshot · \(time)"
-        case .display(let uuid):
-            let name = Displays.name(forUUID: uuid)
-            return "Snapshot · \(name) · \(time)"
-        case .app(let bundleID):
-            let name = RunningApps.displayName(forBundleID: bundleID)
-            return "Snapshot · \(name) · \(time)"
-        }
     }
 
     private func showAlert(title: String, message: String) {

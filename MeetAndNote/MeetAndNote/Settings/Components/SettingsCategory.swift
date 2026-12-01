@@ -58,6 +58,7 @@ nonisolated enum SettingsCategoryID: String, CaseIterable, Identifiable, Hashabl
     case bubbles
     case translation
     case chatHistory
+    case minutes
     case about
 
     var id: String { rawValue }
@@ -72,14 +73,13 @@ extension SettingsCategoryID {
             return .init(
                 id: .appearance,
                 title: "Appearance",
-                subtitle: "Theme, accent, chat colors, windows, display",
+                subtitle: "Theme, windows, display",
                 systemImage: "paintbrush.fill",
                 tint: .pink,
                 group: .general,
                 keywords: [
                     "appearance", "theme", "dark mode", "light mode",
-                    "system", "accent", "color", "colour",
-                    "bubble", "bubbles", "chat colors", "chat colours",
+                    "system",
                     "display", "monitor", "screen", "target",
                     "dock", "dock icon", "presence", "menu bar",
                     "window", "windows", "reset", "positions",
@@ -91,16 +91,13 @@ extension SettingsCategoryID {
             return .init(
                 id: .windows,
                 title: "Windows",
-                subtitle: "Per-window opacity & on-top",
+                subtitle: "Main HUD opacity & on-top",
                 systemImage: "macwindow.on.rectangle",
                 tint: .cyan,
                 group: .privacy,
                 keywords: [
                     "windows", "opacity",
-                    "always on top",
-                    "main hud",
-                    "settings hud", "fullscreen", "spaces",
-                    "all spaces",
+                    "always on top", "main hud",
                 ]
             )
 
@@ -108,14 +105,13 @@ extension SettingsCategoryID {
             return .init(
                 id: .ccHUD,
                 title: "CC HUD",
-                subtitle: "Caption strip — size, opacity, colours",
+                subtitle: "Caption strip — size, opacity, on-top",
                 systemImage: "captions.bubble.fill",
                 tint: .green,
                 group: .privacy,
                 keywords: [
                     "cc", "cc hud", "captions", "subtitles", "strip",
-                    "opacity", "colour", "color", "background",
-                    "previous", "current", "translation",
+                    "opacity", "background",
                     "size", "width", "height", "bottom",
                     "preview", "always on top", "spaces",
                 ]
@@ -139,13 +135,12 @@ extension SettingsCategoryID {
             return .init(
                 id: .hotkeys,
                 title: "Hotkeys",
-                subtitle: "Global shortcuts & screenshot target",
+                subtitle: "Global shortcuts",
                 systemImage: "command.square.fill",
                 tint: .indigo,
                 group: .privacy,
                 keywords: [
                     "hotkey", "hotkeys", "shortcut", "shortcuts",
-                    "screenshot", "target",
                 ]
             )
 
@@ -210,6 +205,13 @@ extension SettingsCategoryID {
                 ]
             )
 
+        case .minutes:
+            return .init(
+                id: .minutes, title: "会议纪要", subtitle: "DeepSeek, OpenAI, OpenRouter API Keys",
+                systemImage: "doc.text.magnifyingglass", tint: .blue, group: .system,
+                keywords: ["minutes", "summarize", "summary", "会议纪要", "api key", "deepseek", "openai", "openrouter"]
+            )
+
         case .about:
             return .init(
                 id: .about,
@@ -220,7 +222,7 @@ extension SettingsCategoryID {
                 group: .system,
                 keywords: [
                     "about", "version", "bundle",
-                    "github", "license",
+                    "github", "license", "diagnostics", "logs", "日志", "诊断",
                 ]
             )
         }
@@ -239,6 +241,7 @@ extension SettingsCategoryID {
         case .bubbles:       BubblesSection()
         case .translation:   TranslationSection()
         case .chatHistory:   ChatHistorySection()
+        case .minutes:       MinutesSection()
         case .about:         AboutSection()
         }
     }

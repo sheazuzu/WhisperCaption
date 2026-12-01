@@ -14,10 +14,14 @@ struct ContentView: View {
     @Environment(SettingsStore.self)     private var settings
     @Environment(ChatHistoryStore.self)  private var history
 
+    /// Transcript keyword search (⌘F) — bar lives in the top bar, match
+    /// highlighting/scrolling in the chat feed.
+    @State private var search = TranscriptSearchState()
+
     var body: some View {
         VStack(spacing: 0) {
-            TopBar(stream: stream)
-            UnifiedChat(stream: stream)
+            TopBar(stream: stream, search: search)
+            UnifiedChat(stream: stream, search: search)
             BottomBar(stream: stream)
         }
         .frame(minWidth: 760, idealWidth: 920, minHeight: 600, idealHeight: 720)
@@ -61,6 +65,7 @@ private struct BackgroundGradient: View {
 
 private struct TopBar: View {
     @Bindable var stream: CaptionStream
+    let search: TranscriptSearchState
     @Environment(ChatHistoryStore.self) private var history
     @Environment(\.openSettings) private var openSettings
 
@@ -80,6 +85,20 @@ private struct TopBar: View {
                 ControlButton(stream: stream)
 
                 Button {
+                    if search.isPresented { search.dismiss() } else { search.present() }
+                } label: {
+                    Image(systemName: "magnifyingglass")
+                        .font(.system(size: 16, weight: .semibold))
+                        .frame(width: 28, height: 28)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.large)
+                .keyboardShortcut("f", modifiers: .command)
+                .disabled(stream.captions.isEmpty)
+                .help("Search transcript (⌘F)")
+                .accessibilityLabel("Search transcript")
+
+                Button {
                     NSApp.activate(ignoringOtherApps: true)
                     openSettings()
                 } label: {
@@ -96,10 +115,18 @@ private struct TopBar: View {
             .padding(.horizontal, 22)
             .padding(.vertical, 14)
 
+            if search.isPresented {
+                TranscriptSearchBar(search: search)
+                    .padding(.horizontal, 22)
+                    .padding(.bottom, 12)
+                    .transition(.move(edge: .top).combined(with: .opacity))
+            }
+
             Divider()
                 .opacity(0.25)
         }
         .background(.bar)
+        .animation(.easeInOut(duration: 0.18), value: search.isPresented)
     }
 }
 
@@ -199,6 +226,7 @@ private struct ChatPicker: View {
         .menuStyle(.borderlessButton)
         .menuIndicator(.hidden)
         .fixedSize()
+        .accessibilityIdentifier("mainHUD.chatMenu")
         .help("Active chat. Open the menu to switch, rename or start a new one.")
         .contextMenu {
             Button("Rename current chat…") { beginRename() }
@@ -382,6 +410,7 @@ private struct ControlButton: View {
 
 private struct UnifiedChat: View {
     let stream: CaptionStream
+    let search: TranscriptSearchState
     @Environment(SettingsStore.self) private var settings
     @Environment(ChatHistoryStore.self) private var history
 
@@ -437,11 +466,23 @@ private struct UnifiedChat: View {
             if !orderedCaptions.isEmpty || !isLoading {
                 CaptionFeed(
                     captions: orderedCaptions,
-                    imageStore: history.imageStore(forSessionID: stream.activeSession.id)
+                    imageStore: history.imageStore(forSessionID: stream.activeSession.id),
+                    search: search
                 )
             }
         }
         .frame(maxHeight: .infinity)
+        .onChange(of: search.query) { _, _ in
+            search.refresh(captions: orderedCaptions)
+        }
+        .onChange(of: search.isPresented) { _, presented in
+            if presented { search.refresh(captions: orderedCaptions) }
+        }
+        .onChange(of: stream.captions) { _, _ in
+            // Live transcription / deletions / session restores — keep
+            // the match list in sync while the user is searching.
+            if search.isEngaged { search.refresh(captions: orderedCaptions) }
+        }
     }
 }
 
@@ -458,8 +499,8 @@ private struct SourceHeaderRow: View {
 
     var body: some View {
         @Bindable var settings = settings
-        let systemTint = settings.systemBubbleColor.color
-        let micTint    = settings.micBubbleColor.color
+        let systemTint = Color.green
+        let micTint    = Color.blue
         HStack(spacing: 12) {
             SourceHeaderCard(
                 title: "System audio",
@@ -631,6 +672,9 @@ private struct SourceHeaderCard: View {
 /// is running, every caption update jumps the feed to the latest. When off
 /// (or when no stream is running), the viewport stays where the user put
 /// it — so reading history isn't yanked away by the next partial.
+/// Transcript search (⌘F) suspends auto-scroll while a query is active so
+/// arriving captions don't yank the viewport away from the match the user
+/// is reading.
 ///
 /// We deliberately don't try to auto-detect "user scrolled up" via
 /// `onScrollGeometryChange` — that produced a layout feedback loop with
@@ -639,9 +683,15 @@ private struct SourceHeaderCard: View {
 private struct CaptionFeed: View {
     let captions: [Caption]
     let imageStore: ChatImageStore
+    let search: TranscriptSearchState
 
     @Environment(SettingsStore.self) private var settings
     @Environment(CaptionStream.self) private var stream
+
+    /// The active search needle, or nil when search is off/blank.
+    private var activeQuery: String? {
+        search.isEngaged ? search.trimmedQuery : nil
+    }
 
     var body: some View {
         if captions.isEmpty {
@@ -652,8 +702,23 @@ private struct CaptionFeed: View {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 10) {
                         ForEach(captions) { caption in
-                            Bubble(caption: caption, imageStore: imageStore)
+                            if let notice = caption.notice {
+                                SystemNoticeRow(notice: notice)
+                                    .id(caption.id)
+                            } else {
+                                Bubble(
+                                    caption: caption,
+                                    imageStore: imageStore,
+                                    highlightQuery: activeQuery,
+                                    isCurrentMatch: search.currentMatchID == caption.id
+                                )
                                 .id(caption.id)
+                                // While a query is engaged, non-matching
+                                // bubbles fade back so matches pop visually.
+                                .opacity(
+                                    activeQuery == nil || search.matchIDSet.contains(caption.id) ? 1 : 0.3
+                                )
+                            }
                         }
                         Color.clear
                             .frame(height: 1)
@@ -668,7 +733,7 @@ private struct CaptionFeed: View {
                     // times per second. Gated by `isRunning` so the
                     // viewport isn't dragged around when nothing's
                     // actively transcribing.
-                    guard settings.autoScrollMainHUD, stream.state.isRunning else { return }
+                    guard settings.autoScrollMainHUD, stream.state.isRunning, activeQuery == nil else { return }
                     proxy.scrollTo("bottom", anchor: .bottom)
                 }
                 .onChange(of: captions.count) { _, _ in
@@ -678,10 +743,11 @@ private struct CaptionFeed: View {
                     // stream. The delayed re-scroll catches screenshot
                     // bubbles whose final height is only known once the
                     // image has loaded and laid out.
-                    guard settings.autoScrollMainHUD else { return }
+                    guard settings.autoScrollMainHUD, activeQuery == nil else { return }
                     proxy.scrollTo("bottom", anchor: .bottom)
                     Task { @MainActor in
                         try? await Task.sleep(nanoseconds: 100_000_000)
+                        guard !search.isEngaged else { return }
                         proxy.scrollTo("bottom", anchor: .bottom)
                     }
                 }
@@ -691,11 +757,28 @@ private struct CaptionFeed: View {
                     guard newValue else { return }
                     proxy.scrollTo("bottom", anchor: .bottom)
                 }
+                .onChange(of: search.currentMatchID) { _, _ in
+                    // Follow the search cursor — center the current match
+                    // so surrounding context stays readable.
+                    scrollToCurrentMatch(proxy)
+                }
+                .onChange(of: search.navigationTick) { _, _ in
+                    // Fires on navigation and on "new query, snap to
+                    // match #1" — covers the case where the first match's
+                    // ID didn't change between queries.
+                    scrollToCurrentMatch(proxy)
+                }
                 .onAppear {
                     proxy.scrollTo("bottom", anchor: .bottom)
                 }
             }
         }
+    }
+
+    /// Scrolls the current search match to the middle of the viewport.
+    private func scrollToCurrentMatch(_ proxy: ScrollViewProxy) {
+        guard let id = search.currentMatchID else { return }
+        proxy.scrollTo(id, anchor: .center)
     }
 }
 
@@ -870,13 +953,58 @@ private struct EmptyState: View {
     }
 }
 
+/// Centered system notice rendered inline in the feed instead of a chat
+/// bubble — e.g. the stream-resumed marker that flags where speaker
+/// numbering restarted.
+private struct SystemNoticeRow: View {
+    let notice: Caption.Notice
+
+    private var symbol: String {
+        switch notice {
+        case .streamResumed:          return "arrow.triangle.2.circlepath"
+        case .transcriptionRestarted: return "arrow.clockwise.circle"
+        }
+    }
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Rectangle()
+                .fill(Color.primary.opacity(0.12))
+                .frame(height: 1)
+
+            Label(notice.message, systemImage: symbol)
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+                .multilineTextAlignment(.center)
+
+            Rectangle()
+                .fill(Color.primary.opacity(0.12))
+                .frame(height: 1)
+        }
+        .padding(.vertical, 2)
+        .help("Automatic speaker labels restart with every engine session — labels on either side of this marker are not linked.")
+    }
+}
+
 private struct Bubble: View {
     let caption: Caption
     let imageStore: ChatImageStore
+    /// Active transcript-search needle; nil when search is off/blank.
+    /// Matches inside the bubble text (and translation) get a yellow
+    /// highlight.
+    var highlightQuery: String?
+    /// True while this bubble is the search's current match — paints the
+    /// solid find-bar yellow plus an orange ring around the bubble.
+    var isCurrentMatch: Bool
 
     @Environment(CaptionStream.self) private var stream
     @Environment(SettingsStore.self) private var settings
     @Environment(\.captionTranslator) private var translator
+
+    /// Speaker-rename dialog state (context menu → "Rename speaker…").
+    @State private var renamingSpeaker = false
+    @State private var renameDraft = ""
 
     /// Side of the chat the bubble lives on:
     ///   - `.system`     → left (the other side)
@@ -888,14 +1016,19 @@ private struct Bubble: View {
         }
     }
 
-    /// Per-source hue, pulled from Settings → Appearance → Bubble colors.
-    /// `BubbleColor.accent` resolves to `Color.accentColor`, so leaving both
-    /// pickers on "Match accent" makes the chat a single-color stream;
-    /// distinct picks keep mic / system visually separable.
     private var tint: Color {
         switch caption.source {
-        case .system:     return settings.systemBubbleColor.color
-        case .microphone: return settings.micBubbleColor.color
+        case .system:     return .green
+        case .microphone: return .blue
+        }
+    }
+
+    /// Bubble text, with search hits highlighted when a query is active.
+    private var bodyText: AttributedString {
+        if let query = highlightQuery, !query.isEmpty {
+            TranscriptSearchState.highlighted(caption.text, needle: query, strong: isCurrentMatch)
+        } else {
+            AttributedString(caption.text)
         }
     }
 
@@ -910,10 +1043,12 @@ private struct Bubble: View {
                         fullImageURL: imageStore.url(forFilename: filename),
                         label: caption.text,
                         tint: tint,
-                        alignment: alignment
+                        alignment: alignment,
+                        highlightQuery: highlightQuery,
+                        isCurrentMatch: isCurrentMatch
                     )
                 } else {
-                    Text(caption.text)
+                    Text(bodyText)
                         .font(.system(size: settings.bubbleFontSize))
                         .foregroundStyle(caption.isFinal ? .primary : .secondary)
                         .multilineTextAlignment(alignment == .leading ? .leading : .trailing)
@@ -936,8 +1071,10 @@ private struct Bubble: View {
                         .overlay(
                             RoundedRectangle(cornerRadius: 18, style: .continuous)
                                 .strokeBorder(
-                                    tint.opacity(caption.isFinal ? 0.18 : 0.32),
-                                    lineWidth: caption.isFinal ? 0.6 : 1
+                                    isCurrentMatch
+                                        ? Color.orange.opacity(0.85)
+                                        : tint.opacity(caption.isFinal ? 0.18 : 0.32),
+                                    lineWidth: isCurrentMatch ? 2 : (caption.isFinal ? 0.6 : 1)
                                 )
                         )
                         .shadow(
@@ -948,10 +1085,37 @@ private struct Bubble: View {
                 }
 
                 if let translated = trimmedTranslation {
-                    TranslationRow(text: translated, tint: tint, alignment: alignment)
+                    TranslationRow(
+                        text: translated,
+                        tint: tint,
+                        alignment: alignment,
+                        highlightQuery: highlightQuery,
+                        isCurrentMatch: isCurrentMatch
+                    )
                 }
 
                 HStack(spacing: 6) {
+                    if let speaker = caption.speaker {
+                        HStack(spacing: 4) {
+                            Circle()
+                                .fill(Caption.speakerTint(speaker))
+                                .frame(width: 6, height: 6)
+                            Text(stream.speakerDisplayName(speaker))
+                                .foregroundStyle(Caption.speakerTint(speaker))
+                        }
+                        .font(.caption2.weight(.bold))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 1)
+                        .background(
+                            Capsule(style: .continuous)
+                                .fill(Caption.speakerTint(speaker).opacity(0.14))
+                        )
+                        .overlay(
+                            Capsule(style: .continuous)
+                                .strokeBorder(Caption.speakerTint(speaker).opacity(0.35), lineWidth: 0.5)
+                        )
+                        .help("Identified by speaker diarization — same color = same speaker within this source.")
+                    }
                     if let lang = caption.language {
                         Text(lang.badge)
                             .font(.caption2.weight(.bold))
@@ -974,6 +1138,17 @@ private struct Bubble: View {
             if alignment == .leading { Spacer(minLength: 32) }
         }
         .frame(maxWidth: .infinity, alignment: alignment == .leading ? .leading : .trailing)
+        .alert("Rename speaker", isPresented: $renamingSpeaker) {
+            TextField("Display name", text: $renameDraft)
+            Button("Rename") {
+                if let speakerID = caption.speaker {
+                    stream.renameSpeaker(speakerID, to: renameDraft)
+                }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Applies to every bubble, copy, export and meeting minutes in this chat. Leave empty to reset to the default label.")
+        }
     }
 
     // MARK: - Context menu
@@ -1057,6 +1232,16 @@ private struct Bubble: View {
             Divider()
         }
 
+        if let speakerID = caption.speaker {
+            Button {
+                renameDraft = stream.speakerDisplayName(speakerID)
+                renamingSpeaker = true
+            } label: {
+                Label("Rename speaker…", systemImage: "person.crop.circle")
+            }
+            Divider()
+        }
+
         Button(role: .destructive) {
             stream.deleteCaption(caption.id)
         } label: {
@@ -1133,8 +1318,22 @@ private struct TranslationRow: View {
     let text: String
     let tint: Color
     let alignment: HorizontalAlignment
+    /// Active transcript-search needle; nil when search is off/blank.
+    var highlightQuery: String?
+    /// True while the parent bubble is the search's current match.
+    var isCurrentMatch: Bool = false
 
     @Environment(SettingsStore.self) private var settings
+
+    /// Translation text, with search hits highlighted when a query is
+    /// active (matches typed against the translation itself).
+    private var displayText: AttributedString {
+        if let query = highlightQuery, !query.isEmpty {
+            TranscriptSearchState.highlighted(text, needle: query, strong: isCurrentMatch)
+        } else {
+            AttributedString(text)
+        }
+    }
 
     var body: some View {
         HStack(alignment: .top, spacing: 6) {
@@ -1142,7 +1341,7 @@ private struct TranslationRow: View {
                 .font(.caption2.weight(.semibold))
                 .foregroundStyle(tint.opacity(0.85))
                 .padding(.top, 2)
-            Text(text)
+            Text(displayText)
                 .font(.system(size: max(8, settings.bubbleFontSize - 1)))
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(alignment == .leading ? .leading : .trailing)
@@ -1166,8 +1365,22 @@ private struct ScreenshotBubbleBody: View {
     let label: String
     let tint: Color
     let alignment: HorizontalAlignment
+    /// Active transcript-search needle; nil when search is off/blank.
+    var highlightQuery: String?
+    /// True while the parent bubble is the search's current match.
+    var isCurrentMatch: Bool = false
 
     @State private var quickLookURL: URL?
+
+    /// Caption label, with search hits highlighted when a query is
+    /// active.
+    private var labelText: AttributedString {
+        if let query = highlightQuery, !query.isEmpty {
+            TranscriptSearchState.highlighted(label, needle: query, strong: isCurrentMatch)
+        } else {
+            AttributedString(label)
+        }
+    }
 
     var body: some View {
         VStack(alignment: alignment == .leading ? .leading : .trailing, spacing: 8) {
@@ -1184,9 +1397,12 @@ private struct ScreenshotBubbleBody: View {
                 .onTapGesture { quickLookURL = fullImageURL }
                 .help("Click to preview full size")
 
-            Label(label, systemImage: "camera.viewfinder")
-                .font(.caption2)
-                .foregroundStyle(.secondary)
+            HStack(spacing: 4) {
+                Image(systemName: "camera.viewfinder")
+                Text(labelText)
+            }
+            .font(.caption2)
+            .foregroundStyle(.secondary)
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 10)
@@ -1196,7 +1412,10 @@ private struct ScreenshotBubbleBody: View {
         )
         .overlay(
             RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .strokeBorder(tint.opacity(0.22), lineWidth: 0.6)
+                .strokeBorder(
+                    isCurrentMatch ? Color.orange.opacity(0.85) : tint.opacity(0.22),
+                    lineWidth: isCurrentMatch ? 2 : 0.6
+                )
         )
         .quickLookPreview($quickLookURL)
     }
@@ -1297,6 +1516,7 @@ private struct ErrorView: View {
 
 private struct BottomBar: View {
     let stream: CaptionStream
+    @Environment(MinutesCoordinator.self) private var minutes
     @Environment(SettingsStore.self) private var settings
 
     /// Short-lived "Copied!" badge replacing the button label after a
@@ -1311,7 +1531,7 @@ private struct BottomBar: View {
         case .deepgram:   return "Deepgram Nova-3 · cloud"
         case .elevenlabs: return "ElevenLabs Scribe v2 · cloud"
         case .assemblyai: return "AssemblyAI Universal · cloud"
-        case .soniox:     return "Soniox stt-rt-preview · cloud"
+        case .soniox:     return "Soniox stt-rt-v6 · cloud"
         }
     }
 
@@ -1340,6 +1560,10 @@ private struct BottomBar: View {
 
                 AutoScrollToggle()
 
+                if !stream.knownSpeakerIDs.isEmpty {
+                    SpeakerManagerButton()
+                }
+
                 Button {
                     copyAllCaptions()
                 } label: {
@@ -1354,6 +1578,18 @@ private struct BottomBar: View {
                 .controlSize(.regular)
                 .disabled(!hasAnyCaption)
                 .help("Copy every caption in this chat to the clipboard as plain transcript text (translations excluded).")
+
+                Button { minutes.open() } label: {
+                    Label("Summarize", systemImage: "doc.text.magnifyingglass")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.regular)
+                .accessibilityIdentifier("minutes.open")
+                .help("Prepare meeting notes, then confirm before sending to the selected model.")
+                .sheet(isPresented: Binding(get: { minutes.isPresented }, set: { minutes.isPresented = $0 }),
+                       onDismiss: { minutes.close() }) {
+                    MinutesView(coordinator: minutes)
+                }
 
                 Spacer()
 
@@ -1413,7 +1649,22 @@ private struct BottomBar: View {
         var lines: [String] = []
         for caption in ordered {
             let stamp = timeFormatter.string(from: caption.startedAt)
-            let sourceTag: String = (caption.source == .microphone) ? "Me" : "System"
+
+            // System notices (e.g. stream-resumed) become standalone
+            // marker lines so pasted transcripts carry the same
+            // speaker-continuity warnings the UI shows.
+            if let notice = caption.notice {
+                lines.append("[\(stamp)] — \(notice.message) —")
+                continue
+            }
+
+            let sourceTag: String = {
+                let base = (caption.source == .microphone) ? "Me" : "System"
+                if let speakerID = caption.speaker {
+                    return "\(base) · \(stream.speakerDisplayName(speakerID))"
+                }
+                return base
+            }()
             let text = caption.text.trimmingCharacters(in: .whitespacesAndNewlines)
 
             if caption.imageFilename != nil {
@@ -1461,6 +1712,68 @@ private struct AutoScrollToggle: View {
         .help(settings.autoScrollMainHUD
             ? "Auto-scroll ON — feed follows the latest caption. Click to disable so you can read history."
             : "Auto-scroll OFF — feed stays where you scrolled it. Click to follow the latest caption again.")
+    }
+}
+
+/// Bottom-bar entry for the speaker manager popover: lists everyone the
+/// engine diarized in this chat with a live-rename field per speaker.
+/// Only visible when at least one speaker label exists.
+private struct SpeakerManagerButton: View {
+    @Environment(CaptionStream.self) private var stream
+    @State private var presented = false
+
+    var body: some View {
+        Button {
+            presented = true
+        } label: {
+            Label("Speakers", systemImage: "person.2")
+        }
+        .buttonStyle(.bordered)
+        .controlSize(.regular)
+        .popover(isPresented: $presented, arrowEdge: .top) {
+            SpeakerManagerPopover()
+        }
+        .help("Rename the speakers identified by diarization in this chat.")
+        .accessibilityLabel("Manage speakers")
+    }
+}
+
+/// The popover itself — one row per diarized speaker with a color dot
+/// matching the bubble badges and a text field. Edits apply live and
+/// persist with the chat; clearing a field resets to "Speaker N".
+private struct SpeakerManagerPopover: View {
+    @Environment(CaptionStream.self) private var stream
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Speakers in this chat")
+                .font(.headline)
+            Text("Names apply to every bubble, copy, export and meeting minutes. Clear a field to reset the default label.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            ForEach(stream.knownSpeakerIDs, id: \.self) { id in
+                HStack(spacing: 8) {
+                    Circle()
+                        .fill(Caption.speakerTint(id))
+                        .frame(width: 8, height: 8)
+                    TextField("Speaker \(id + 1)", text: nameBinding(id))
+                        .textFieldStyle(.roundedBorder)
+                }
+            }
+        }
+        .padding(14)
+        .frame(minWidth: 280)
+    }
+
+    /// Live binding into the session's speakerNames — each keystroke
+    /// persists (the autosave debounce coalesces the disk writes).
+    private func nameBinding(_ id: Int) -> Binding<String> {
+        Binding(
+            get: { stream.activeSession.speakerNames?["\(id)"] ?? "" },
+            set: { stream.renameSpeaker(id, to: $0) }
+        )
     }
 }
 

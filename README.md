@@ -135,15 +135,15 @@ Independent **opacity**, **always-on-top**, and **show-on-all-Spaces** settings 
 <td valign="top">
 
 ### ⌨️ Hotkeys, App Intents, Shortcuts
-Global keyboard shortcuts for toggling each HUD and cycling opacity. App Intents for Stream Deck, Raycast, Apple Shortcuts, and the menu-bar quick actions: _Toggle Main HUD_, _Toggle CC HUD_, _Set Opacity_, _Take Screenshot_.
+Optional global keyboard shortcuts and App Intents for two everyday actions: _Toggle Main HUD_ and _Toggle CC HUD_. Configure keyboard shortcuts in Settings → Hotkeys or use Apple Shortcuts.
 
 </td>
 </tr>
 <tr>
 <td valign="top">
 
-### 📸 Snapshot the moment
-A single keystroke (or menu item, or Shortcut) captures the active window of the focused app and attaches it to your transcript — handy when somebody shares a diagram on a call and the audio alone doesn't capture what they meant.
+### Consistent appearance
+Choose System, Light, or Dark appearance with a built-in palette for captions and translations. Settings uses standard macOS window behavior. Existing images in older transcripts remain viewable and exportable; new screenshot notes are no longer supported.
 
 </td>
 <td valign="top">
@@ -302,16 +302,14 @@ For the cinema-style caption strip across the bottom of the screen, open **Setti
 
 ## ⌨️ Hotkeys, App Intents, Shortcuts
 
-Out of the box, MeetAndNote registers global hotkeys you can rebind in **Settings → Hotkeys**:
+Global hotkeys are unbound by default. Assign them in **Settings → Hotkeys**:
 
 | Action | Surface |
 |-|-|
 | Toggle Main HUD | Global hotkey · Menu bar · App Intent · Shortcuts |
 | Toggle CC HUD | Global hotkey · Menu bar · App Intent · Shortcuts |
-| Cycle window opacity | Global hotkey · App Intent · Shortcuts |
-| Take screenshot | Menu bar · App Intent · Shortcuts |
 
-Because everything important is an App Intent, you can wire any of it to a Stream Deck button, a Raycast script, a Keyboard Maestro macro, or a single tap of an Elgato gamepad. The "F-key on my desk" school of hotkeys is fully supported.
+The two HUD toggles are also available in Apple Shortcuts. Screenshot capture and parameterized opacity actions are no longer provided.
 
 ---
 

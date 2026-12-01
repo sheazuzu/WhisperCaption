@@ -18,8 +18,13 @@ import OSLog
 ///   - We send 16 kHz mono Int16 LE PCM as binary frames.
 ///   - Server streams JSON text frames:
 ///       * `{"type":"Begin","id":"...","expires_at":N}` → handshake OK.
-///       * `{"type":"Turn","transcript":"...","end_of_turn":bool,"turn_order":N}`
-///         → caption update. `end_of_turn=true` is our `isFinal`.
+///       * `{"type":"Turn","transcript":"...","end_of_turn":bool,"turn_order":N,
+///          "turn_is_formatted":bool}` → caption update. A turn is complete
+///         only where `end_of_turn` AND `turn_is_formatted` are both true;
+///         an unformatted final is followed by a same-`turn_order` re-send
+///         carrying the formatted transcript, which SUPERSEDES it (render
+///         the latest transcript, never append). Our `isFinal` follows
+///         that rule; caption identity follows `turn_order`.
 ///       * `{"type":"Termination",...}` → server-initiated close.
 ///       * `{"type":"Error","error":"..."}` → fatal server error.
 ///
@@ -65,6 +70,16 @@ actor AssemblyAIEngine: TranscriptionEngine {
 
     private var currentCaptionId: UUID?
     private var phraseStartedAt: Date?
+    /// `turn_order` of the newest Turn message seen. v3 keys turns by it
+    /// and guarantees all messages of a turn arrive before the next
+    /// turn's first message; a formatted re-send of a completed turn
+    /// carries the SAME `turn_order` and SUPERSEDES the earlier
+    /// unformatted final. Caption identity therefore follows turn_order —
+    /// a fresh caption id is minted only when the turn actually advances
+    /// (or, on legacy servers with no turn_order, on end_of_turn).
+    /// Without this, the formatted re-send opened a duplicate bubble and
+    /// the chat showed the utterance twice.
+    private var currentTurnOrder: Int?
 
     private enum ConnState {
         case idle
@@ -79,6 +94,12 @@ actor AssemblyAIEngine: TranscriptionEngine {
     /// `end_of_turn=true`. Capped at 60s (~1.9 MB) FIFO so an abnormal
     /// server stall can't swamp memory.
     private var pendingAudio = Data()
+    /// How many leading bytes of `pendingAudio` have already been (re)sent
+    /// by the current replay — the tail beyond it can keep growing while
+    /// a replay `send` is still in flight. Mirrors Soniox's cursor;
+    /// without it, audio ingested during the replay window was buffered
+    /// but never sent, leaving a silent hole in the transcript.
+    private var replayOffset = 0
     private static let pendingAudioCapBytes = 60 * 16_000 * 2
 
     private var lastSendErrorLogAt: Date?
@@ -173,7 +194,9 @@ actor AssemblyAIEngine: TranscriptionEngine {
     func reset() {
         currentCaptionId = nil
         phraseStartedAt = nil
+        currentTurnOrder = nil
         pendingAudio.removeAll(keepingCapacity: true)
+        replayOffset = 0
     }
 
     func close() {
@@ -193,6 +216,7 @@ actor AssemblyAIEngine: TranscriptionEngine {
         }
         task = nil
         pendingAudio.removeAll(keepingCapacity: false)
+        replayOffset = 0
         connectedAt = nil
         lastDisconnectReason = nil
         fastFlapCount = 0
@@ -219,14 +243,15 @@ actor AssemblyAIEngine: TranscriptionEngine {
             // When false we'd have to format partials ourselves.
             URLQueryItem(name: "format_turns", value: "true"),
         ]
-        // Word boost (= our vocabulary hint). AssemblyAI expects a JSON-
-        // encoded array in the query string, URL-encoded. Keep it short
-        // (≤ 50 entries) to stay inside the handshake URL length cap.
-        let boost = Self.parseKeyterms(from: vocabularyHint, limit: 50)
+        // Vocabulary boost. v3's parameter is `keyterms_prompt`: a
+        // JSON-encoded array of terms, max 100 entries, each ≤ 50 chars.
+        // (`word_boost` is the v2 parameter — v3 silently ignores
+        // unrecognized query params, so it never applied.)
+        let boost = Self.parseKeyterms(from: vocabularyHint, limit: 100, maxLen: 50)
         if !boost.isEmpty,
            let json = try? JSONEncoder().encode(boost),
            let str = String(data: json, encoding: .utf8) {
-            items.append(URLQueryItem(name: "word_boost", value: str))
+            items.append(URLQueryItem(name: "keyterms_prompt", value: str))
         }
         components.queryItems = items
         guard let url = components.url else {
@@ -235,6 +260,10 @@ actor AssemblyAIEngine: TranscriptionEngine {
 
         generation &+= 1
         let myGen = generation
+        // A new socket = a new server-side session: `turn_order` numbering
+        // restarts from 0. Forget the old session's counter or every
+        // replayed-audio turn below it would look stale and get dropped.
+        currentTurnOrder = nil
 
         // Header-based auth. AssemblyAI expects the raw key, not Bearer.
         let newTask = webSocketFactory.open(url: url, headers: [
@@ -243,7 +272,7 @@ actor AssemblyAIEngine: TranscriptionEngine {
         self.task = newTask
         self.connectedAt = Date()
 
-        log.info("assemblyai websocket opened: source=\(self.source.rawValue, privacy: .public) word_boost=\(boost.count) gen=\(myGen)")
+        log.info("assemblyai websocket opened: source=\(self.source.rawValue, privacy: .public) keyterms=\(boost.count) gen=\(myGen)")
 
         receiveLoop = Task { [weak self] in
             await self?.runReceiveLoop(generation: myGen)
@@ -360,8 +389,15 @@ actor AssemblyAIEngine: TranscriptionEngine {
 
         pendingAudio.append(pcm)
         if pendingAudio.count > Self.pendingAudioCapBytes {
-            let excess = pendingAudio.count - Self.pendingAudioCapBytes
+            // Trim in one large cut instead of a per-chunk slide: once the
+            // buffer sits at the cap, the old removeFirst(excess ≈ 320 B)
+            // copied the remaining ~1.9 MB on EVERY ingest — up to ~100
+            // chunks/s whenever the server stops finalizing (pure silence
+            // sends no end_of_turn at all). A half-cap cut amortizes to
+            // O(1) per byte and the buffer stays within 30–60 s.
+            let excess = pendingAudio.count - Self.pendingAudioCapBytes / 2
             pendingAudio.removeFirst(excess)
+            replayOffset = max(0, replayOffset - excess)
         }
 
         guard connState == .connected, let task else { return }
@@ -377,15 +413,29 @@ actor AssemblyAIEngine: TranscriptionEngine {
         }
     }
 
+    /// Replay the un-finalised tail onto a freshly opened socket. Audio
+    /// keeps arriving (and appending to `pendingAudio`) while each send
+    /// is in flight, so the loop re-checks the cursor after every send:
+    /// the old single-snapshot flush dropped whatever was ingested
+    /// between the snapshot and `connState = .connected`, which the
+    /// server never saw — a silent hole in the transcript.
     private func flushPendingAudio(generation g: Int) async {
-        guard g == generation, let task else { return }
-        guard !pendingAudio.isEmpty else { return }
-        let bytes = pendingAudio.count
-        do {
-            try await task.send(pendingAudio)
-            log.info("assemblyai replayed \(bytes) bytes of pending audio after reconnect")
-        } catch {
-            log.error("assemblyai replay failed: \(error.localizedDescription, privacy: .public)")
+        // Always start from the head of the buffer: while connected,
+        // everything in `pendingAudio` was already sent once, and the
+        // replay's job is to re-send the whole un-acked tail on the NEW
+        // socket (a stale cursor from an earlier flush would skip it).
+        replayOffset = 0
+        while g == generation, let task {
+            guard replayOffset < pendingAudio.count else { return }
+            let audio = Data(pendingAudio.dropFirst(replayOffset))
+            replayOffset = pendingAudio.count
+            do {
+                try await task.send(audio)
+                log.info("assemblyai replayed \(audio.count) bytes of pending audio after reconnect")
+            } catch {
+                log.error("assemblyai replay failed: \(error.localizedDescription, privacy: .public)")
+                return
+            }
         }
     }
 
@@ -433,6 +483,11 @@ actor AssemblyAIEngine: TranscriptionEngine {
         let transcript: String?
         let end_of_turn: Bool?
         let turn_order: Int?
+        /// Present when the server formats turns. A turn is complete on
+        /// the message where end_of_turn AND turn_is_formatted are both
+        /// true; an end_of_turn with turn_is_formatted=false is followed
+        /// by a same-turn_order re-send carrying the formatted text.
+        let turn_is_formatted: Bool?
         let error: String?
     }
 
@@ -458,13 +513,53 @@ actor AssemblyAIEngine: TranscriptionEngine {
         }
 
         guard decoded.type == "Turn" else { return }
+
+        // --- Turn identity ---
+        // Mint a fresh caption id only when the turn actually advances.
+        // This keeps the formatted re-send of turn N (same turn_order,
+        // supersedes semantics) updating the caption it belongs to,
+        // instead of opening a duplicate bubble below the first one.
+        let endOfTurn = decoded.end_of_turn ?? false
+        let turnOrder = decoded.turn_order
+        if let turnOrder {
+            if let current = currentTurnOrder, turnOrder < current {
+                // Stale re-send for a turn we've already moved past.
+                // The ordering guarantee says this shouldn't happen, but
+                // honouring it would resurrect already-final text.
+                log.info("assemblyai stale turn (order \(turnOrder) < current \(current)); dropping")
+                return
+            }
+            if turnOrder != currentTurnOrder {
+                currentTurnOrder = turnOrder
+                currentCaptionId = nil
+                phraseStartedAt = nil
+            }
+        }
+
+        // Server has finalised the turn's audio — drop tail buffer so the
+        // next reconnect doesn't replay already-transcribed audio. This
+        // must happen BEFORE the empty-transcript guard below: a final
+        // turn with no text is exactly the "speaker went silent" case.
+        // The trigger is end_of_turn alone, not the combined isFinal: the
+        // formatted re-send carries no new audio.
+        if endOfTurn {
+            pendingAudio.removeAll(keepingCapacity: true)
+            replayOffset = 0
+        }
+
+        // A turn is complete only on the message where end_of_turn AND
+        // turn_is_formatted are both true. Older servers don't send
+        // turn_is_formatted / turn_order at all — `?? true` and the nil
+        // branch keep them on the legacy end_of_turn-is-final behaviour.
+        let isFinal: Bool
+        if turnOrder != nil {
+            isFinal = endOfTurn && (decoded.turn_is_formatted ?? true)
+        } else {
+            isFinal = endOfTurn
+        }
+
         let text = (decoded.transcript ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
-
-        let isFinal = decoded.end_of_turn ?? false
-        if isFinal {
-            pendingAudio.removeAll(keepingCapacity: true)
-        }
 
         // Universal-Streaming is English-only; filter against the user's
         // selection anyway so a selection of {de, zh} with .en implicitly
@@ -494,7 +589,12 @@ actor AssemblyAIEngine: TranscriptionEngine {
         )
         captionContinuation.yield(caption)
 
-        if isFinal {
+        if isFinal, turnOrder == nil {
+            // Legacy servers without turn_order: the final itself is the
+            // only signal that the next Turn message starts a new bubble.
+            // With turn_order, the advance check above does this instead —
+            // resetting here would make the formatted re-send of the same
+            // turn open a DUPLICATE bubble.
             currentCaptionId = nil
             phraseStartedAt = nil
         }
@@ -541,11 +641,11 @@ actor AssemblyAIEngine: TranscriptionEngine {
 
     // MARK: - Helpers
 
-    private nonisolated static func parseKeyterms(from raw: String, limit: Int) -> [String] {
+    private nonisolated static func parseKeyterms(from raw: String, limit: Int, maxLen: Int) -> [String] {
         let parts = raw
             .split(separator: ",", omittingEmptySubsequences: true)
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
+            .filter { !$0.isEmpty && $0.count <= maxLen }
         var seen = Set<String>()
         var out: [String] = []
         for term in parts {

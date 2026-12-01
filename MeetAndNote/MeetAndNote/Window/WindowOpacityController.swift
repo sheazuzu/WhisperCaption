@@ -4,7 +4,7 @@ import Observation
 import OSLog
 
 /// Pins `NSWindow.alphaValue` on every HUD whose `HUDDescriptor.opacityStrategy`
-/// is `.windowAlpha` (Main HUD + Settings HUD by default — CC HUD paints
+/// is `.windowAlpha` (Main HUD by default — CC HUD paints
 /// its own background in SwiftUI). Iterates `HUDDescriptor.all` so adding
 /// a new HUD is just one entry in the registry — no controller changes
 /// needed.
@@ -82,13 +82,5 @@ final class WindowOpacityController {
                 self?.applyToAllWindows()
             }
         }
-    }
-
-    /// Clamp helper retained for the App Intent call-sites — keeps the
-    /// intent's "0...100" contract intuitive while ensuring the written
-    /// value lands inside the target HUD's legal opacity range.
-    static func clampOpacity(_ value: Double, for hud: HUDDescriptor) -> Double {
-        let range = hud.opacityRange
-        return min(max(value, range.lowerBound), range.upperBound)
     }
 }

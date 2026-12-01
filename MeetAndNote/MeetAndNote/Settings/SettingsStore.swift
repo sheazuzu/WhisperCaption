@@ -27,7 +27,19 @@ nonisolated enum TranscriptionEngineKind: String, Sendable, Codable, CaseIterabl
         case .deepgram:   return "Cloud — Deepgram Nova-3"
         case .elevenlabs: return "Cloud — ElevenLabs Scribe v2"
         case .assemblyai: return "Cloud — AssemblyAI Universal (English)"
-        case .soniox:     return "Cloud — Soniox stt-rt-preview"
+        case .soniox:     return "Cloud — Soniox stt-rt-v6"
+        }
+    }
+
+    /// Whether the engine can label separate speakers (diarization) in
+    /// its streaming results. Only the cloud engines with documented
+    /// word-level speaker tags qualify; WhisperKit runs locally without
+    /// any speaker model and AssemblyAI's v3 streaming protocol doesn't
+    /// expose per-word speakers.
+    var supportsDiarization: Bool {
+        switch self {
+        case .whisper, .assemblyai: return false
+        case .deepgram, .elevenlabs, .soniox: return true
         }
     }
 }
@@ -146,30 +158,6 @@ final class SettingsStore {
     var appearance: AppearanceMode {
         didSet {
             UserDefaults.standard.set(appearance.rawValue, forKey: Keys.appearance)
-        }
-    }
-
-    var accentColor: AccentChoice {
-        didSet {
-            UserDefaults.standard.set(accentColor.rawValue, forKey: Keys.accentColor)
-        }
-    }
-
-    /// Tint for the user's (microphone) side of the Main HUD chat. Defaults
-    /// to `.accent` so the column follows whichever accent the user picks
-    /// in Appearance.
-    var micBubbleColor: BubbleColor {
-        didSet {
-            UserDefaults.standard.set(micBubbleColor.rawValue, forKey: Keys.micBubbleColor)
-        }
-    }
-
-    /// Tint for the system-audio side of the Main HUD chat. Defaults to
-    /// purple so the two columns stay visually distinct without any setup —
-    /// users who want a single-color chat can flip this to `.accent` too.
-    var systemBubbleColor: BubbleColor {
-        didSet {
-            UserDefaults.standard.set(systemBubbleColor.rawValue, forKey: Keys.systemBubbleColor)
         }
     }
 
@@ -315,6 +303,15 @@ final class SettingsStore {
         }
     }
 
+    /// Label separate speakers in the transcript (diarization). Only
+    /// honoured by engines with `supportsDiarization`; applies on the
+    /// next Start.
+    var diarizeSpeakers: Bool {
+        didSet {
+            UserDefaults.standard.set(diarizeSpeakers, forKey: Keys.diarizeSpeakers)
+        }
+    }
+
     /// Path the user picked for the local WhisperKit model. Required for
     /// the WhisperKit engine — no auto-download. `nil` means "not set".
     var whisperModelFolderPath: String? {
@@ -383,11 +380,6 @@ final class SettingsStore {
 
     // MARK: - Hotkeys
 
-    /// Global shortcut for taking a screenshot. Unbound by default.
-    var screenshotHotkey: HotkeyDescriptor {
-        didSet { Self.persist(screenshotHotkey, key: Keys.screenshotHotkey) }
-    }
-
     /// Global shortcut for toggling the Main HUD window. Unbound by default.
     var mainHUDToggleHotkey: HotkeyDescriptor {
         didSet { Self.persist(mainHUDToggleHotkey, key: Keys.mainHUDToggleHotkey) }
@@ -396,12 +388,6 @@ final class SettingsStore {
     /// Global shortcut for toggling the CC HUD. Unbound by default.
     var ccHUDToggleHotkey: HotkeyDescriptor {
         didSet { Self.persist(ccHUDToggleHotkey, key: Keys.ccHUDToggleHotkey) }
-    }
-
-    /// What the screenshot hot key actually grabs: a display, a specific
-    /// app's frontmost window, or the system default.
-    var screenshotTarget: ScreenshotTarget {
-        didSet { Self.persist(screenshotTarget, key: Keys.screenshotTarget) }
     }
 
     // MARK: - Chat history
@@ -500,64 +486,6 @@ final class SettingsStore {
         ccHUDBottomOffsetByDisplay = dict
     }
 
-    // MARK: - CC HUD colors
-    //
-    // Stored as `#RRGGBBAA` hex strings — UserDefaults round-trip is plain
-    // string. `CCHUDView` reads via the `cc*Color` SwiftUI Color helpers
-    // below; the ColorPicker in Settings writes through the same helpers.
-
-    /// Background plate colour. The window's opacity slider still scales
-    /// this; storing alpha here lets a user pick e.g. dark blue translucent
-    /// without flipping the global slider.
-    var ccBackgroundColorHex: String {
-        didSet { UserDefaults.standard.set(ccBackgroundColorHex, forKey: Keys.ccBackgroundColorHex) }
-    }
-
-    /// Colour of the previous (older) caption row text. Default is white;
-    /// the view dims it via `.opacity(0.55)` so the current row stands out.
-    var ccPreviousLineColorHex: String {
-        didSet { UserDefaults.standard.set(ccPreviousLineColorHex, forKey: Keys.ccPreviousLineColorHex) }
-    }
-
-    /// Colour of the current (latest) caption row text. Default white.
-    var ccCurrentLineColorHex: String {
-        didSet { UserDefaults.standard.set(ccCurrentLineColorHex, forKey: Keys.ccCurrentLineColorHex) }
-    }
-
-    /// Colour of the translation text under each caption. Default is the
-    /// warm yellow movie-subtitle convention.
-    var ccTranslationColorHex: String {
-        didSet { UserDefaults.standard.set(ccTranslationColorHex, forKey: Keys.ccTranslationColorHex) }
-    }
-
-    static let defaultCCBackgroundColorHex     = "#000000FF"
-    static let defaultCCPreviousLineColorHex   = "#FFFFFFFF"
-    static let defaultCCCurrentLineColorHex    = "#FFFFFFFF"
-    static let defaultCCTranslationColorHex    = "#FFD966FF"
-
-    /// SwiftUI Color reader/writer for the background hex — falls back to
-    /// the hard default if the stored string is somehow malformed (manual
-    /// edit of UserDefaults).
-    var ccBackgroundColor: Color {
-        get { Color(hex: ccBackgroundColorHex) ?? .black }
-        set { ccBackgroundColorHex = newValue.toHexRGBA() ?? Self.defaultCCBackgroundColorHex }
-    }
-
-    var ccPreviousLineColor: Color {
-        get { Color(hex: ccPreviousLineColorHex) ?? .white }
-        set { ccPreviousLineColorHex = newValue.toHexRGBA() ?? Self.defaultCCPreviousLineColorHex }
-    }
-
-    var ccCurrentLineColor: Color {
-        get { Color(hex: ccCurrentLineColorHex) ?? .white }
-        set { ccCurrentLineColorHex = newValue.toHexRGBA() ?? Self.defaultCCCurrentLineColorHex }
-    }
-
-    var ccTranslationColor: Color {
-        get { Color(hex: ccTranslationColorHex) ?? Color(red: 1.00, green: 0.85, blue: 0.40) }
-        set { ccTranslationColorHex = newValue.toHexRGBA() ?? Self.defaultCCTranslationColorHex }
-    }
-
     // MARK: - Translation
 
     /// Master switch for the auto-translate feature. Off by default.
@@ -596,15 +524,6 @@ final class SettingsStore {
 
         let storedAppearance = defaults.string(forKey: Keys.appearance) ?? ""
         self.appearance = AppearanceMode(rawValue: storedAppearance) ?? .system
-
-        let storedAccent = defaults.string(forKey: Keys.accentColor) ?? ""
-        self.accentColor = AccentChoice(rawValue: storedAccent) ?? .system
-
-        let storedMicBubble = defaults.string(forKey: Keys.micBubbleColor) ?? ""
-        self.micBubbleColor = BubbleColor(rawValue: storedMicBubble) ?? .accent
-
-        let storedSystemBubble = defaults.string(forKey: Keys.systemBubbleColor) ?? ""
-        self.systemBubbleColor = BubbleColor(rawValue: storedSystemBubble) ?? .purple
 
         if defaults.object(forKey: Keys.captureMicrophone) == nil {
             self.captureMicrophone = true
@@ -671,6 +590,8 @@ final class SettingsStore {
         let storedEngine = defaults.string(forKey: Keys.transcriptionEngine) ?? ""
         self.transcriptionEngine = TranscriptionEngineKind(rawValue: storedEngine) ?? .whisper
 
+        self.diarizeSpeakers = defaults.bool(forKey: Keys.diarizeSpeakers)
+
         let storedModel = defaults.string(forKey: Keys.whisperModel) ?? ""
         self.whisperModel = WhisperModel(rawValue: storedModel) ?? .small
 
@@ -680,26 +601,14 @@ final class SettingsStore {
         let storedTokenizerFolder = defaults.string(forKey: Keys.whisperTokenizerFolderPath)
         self.whisperTokenizerFolderPath = (storedTokenizerFolder?.isEmpty == false) ? storedTokenizerFolder : nil
 
-        self.screenshotHotkey      = Self.loadCodable(key: Keys.screenshotHotkey)      ?? .defaultScreenshot
         self.mainHUDToggleHotkey   = Self.loadCodable(key: Keys.mainHUDToggleHotkey)   ?? .defaultMainHUDToggle
         self.ccHUDToggleHotkey     = Self.loadCodable(key: Keys.ccHUDToggleHotkey)     ?? .defaultCCHUDToggle
-        self.screenshotTarget      = Self.loadCodable(key: Keys.screenshotTarget)      ?? .systemDefault
 
         // CC HUD geometry — missing dict means "every display un-tuned"
         // and the accessors fall back to the global defaults.
         self.ccHUDWidthFractionByDisplay = Self.loadCodable(key: Keys.ccHUDWidthFractionByDisplay) ?? [:]
         self.ccHUDHeightByDisplay        = Self.loadCodable(key: Keys.ccHUDHeightByDisplay)        ?? [:]
         self.ccHUDBottomOffsetByDisplay  = Self.loadCodable(key: Keys.ccHUDBottomOffsetByDisplay)  ?? [:]
-
-        // CC HUD colours — fall back to hard defaults if absent or malformed.
-        self.ccBackgroundColorHex    = defaults.string(forKey: Keys.ccBackgroundColorHex)
-            ?? Self.defaultCCBackgroundColorHex
-        self.ccPreviousLineColorHex  = defaults.string(forKey: Keys.ccPreviousLineColorHex)
-            ?? Self.defaultCCPreviousLineColorHex
-        self.ccCurrentLineColorHex   = defaults.string(forKey: Keys.ccCurrentLineColorHex)
-            ?? Self.defaultCCCurrentLineColorHex
-        self.ccTranslationColorHex   = defaults.string(forKey: Keys.ccTranslationColorHex)
-            ?? Self.defaultCCTranslationColorHex
 
         self.translationEnabled = defaults.bool(forKey: Keys.translationEnabled)
         let storedTarget = defaults.string(forKey: Keys.translationTargetLanguage) ?? ""
@@ -787,10 +696,9 @@ final class SettingsStore {
         static let assemblyAIAPIKey         = "assemblyai-api-key"
         static let sonioxAPIKey             = "soniox-api-key"
         static let transcriptionEngine      = "MeetAndNote.settings.transcriptionEngine"
-        static let screenshotHotkey         = "MeetAndNote.settings.screenshotHotkey"
+        static let diarizeSpeakers          = "MeetAndNote.settings.diarizeSpeakers"
         static let mainHUDToggleHotkey      = "MeetAndNote.settings.mainHUDToggleHotkey"
         static let ccHUDToggleHotkey        = "MeetAndNote.settings.ccHUDToggleHotkey"
-        static let screenshotTarget         = "MeetAndNote.settings.screenshotTarget"
         static let whisperModel             = "MeetAndNote.settings.whisperModel"
         static let whisperModelFolderPath   = "MeetAndNote.settings.whisperModelFolderPath"
         static let whisperTokenizerFolderPath = "MeetAndNote.settings.whisperTokenizerFolderPath"
@@ -798,14 +706,7 @@ final class SettingsStore {
         static let ccHUDWidthFractionByDisplay = "MeetAndNote.settings.ccHUDWidthFractionByDisplay"
         static let ccHUDHeightByDisplay        = "MeetAndNote.settings.ccHUDHeightByDisplay"
         static let ccHUDBottomOffsetByDisplay  = "MeetAndNote.settings.ccHUDBottomOffsetByDisplay"
-        static let ccBackgroundColorHex        = "MeetAndNote.settings.ccBackgroundColorHex"
-        static let ccPreviousLineColorHex      = "MeetAndNote.settings.ccPreviousLineColorHex"
-        static let ccCurrentLineColorHex       = "MeetAndNote.settings.ccCurrentLineColorHex"
-        static let ccTranslationColorHex       = "MeetAndNote.settings.ccTranslationColorHex"
         static let appearance                  = "MeetAndNote.settings.appearance"
-        static let accentColor                 = "MeetAndNote.settings.accentColor"
-        static let micBubbleColor              = "MeetAndNote.settings.micBubbleColor"
-        static let systemBubbleColor           = "MeetAndNote.settings.systemBubbleColor"
         static let activeChatID                = "MeetAndNote.settings.activeChatID"
         static let translationEnabled          = "MeetAndNote.settings.translationEnabled"
         static let translationTargetLanguage   = "MeetAndNote.settings.translationTargetLanguage"

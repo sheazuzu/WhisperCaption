@@ -1,7 +1,6 @@
 import SwiftUI
 
-/// Unified "look & layout" page — theme, accent, chat bubble colors,
-/// app-presence (Dock icon), reset windows, and target display.
+/// Unified "look & layout" page — theme, reset windows, and target display.
 ///
 /// This section is the merge of what used to be three separate sidebar
 /// entries (General + Appearance + Display). They were collapsed because
@@ -17,8 +16,6 @@ struct AppearanceSection: View {
     private let descriptor = SettingsCategoryID.appearance.descriptor
 
     var body: some View {
-        @Bindable var store = store
-
         SectionShell(descriptor: descriptor) {
 
             // Theme tiles
@@ -36,34 +33,6 @@ struct AppearanceSection: View {
                                 store.appearance = mode
                             }
                         }
-                    }
-                }
-            }
-
-            // Accent picker
-            SettingsCard(
-                title: "Accent color",
-                footer: "Applies app-wide — Settings controls, Main HUD chrome, and any bubble whose color is set to `Match accent`. `System` follows the macOS-wide accent."
-            ) {
-                AccentPicker(selection: $store.accentColor)
-            }
-
-            // Bubble colors
-            SettingsCard(
-                title: "Chat bubble colors",
-                footer: "Per-side tint for the chat in the Main HUD. `Match accent` makes a bubble follow the accent above; pick a fixed color to lock it. Use the same value for both sides if you prefer a single-color chat."
-            ) {
-                VStack(alignment: .leading, spacing: 14) {
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("Microphone (your side)")
-                            .font(.callout.weight(.medium))
-                        BubbleColorPicker(selection: $store.micBubbleColor)
-                    }
-                    Divider().opacity(0.4)
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("System audio (other side)")
-                            .font(.callout.weight(.medium))
-                        BubbleColorPicker(selection: $store.systemBubbleColor)
                     }
                 }
             }
@@ -224,147 +193,6 @@ private struct ThemeTile: View {
         case .light:  return Color.black
         case .dark:   return Color.white
         }
-    }
-}
-
-// MARK: - Accent picker
-
-private struct AccentPicker: View {
-
-    @Binding var selection: AccentChoice
-
-    private let columns = [
-        GridItem(.adaptive(minimum: 44, maximum: 56), spacing: 12)
-    ]
-
-    var body: some View {
-        LazyVGrid(columns: columns, alignment: .leading, spacing: 12) {
-            ForEach(AccentChoice.allCases) { choice in
-                AccentSwatch(
-                    choice: choice,
-                    isSelected: selection == choice
-                ) {
-                    withAnimation(.easeOut(duration: 0.16)) {
-                        selection = choice
-                    }
-                }
-            }
-        }
-    }
-}
-
-private struct AccentSwatch: View {
-
-    let choice: AccentChoice
-    let isSelected: Bool
-    let action: () -> Void
-
-    var body: some View {
-        Button(action: action) {
-            VStack(spacing: 4) {
-                ZStack {
-                    Circle()
-                        .fill(choice.swatchColor.gradient)
-                        .frame(width: 26, height: 26)
-
-                    if isSelected {
-                        Circle()
-                            .strokeBorder(Color.primary, lineWidth: 2)
-                            .frame(width: 32, height: 32)
-                    }
-
-                    if choice == .system {
-                        Image(systemName: "a.circle")
-                            .font(.system(size: 14, weight: .bold))
-                            .foregroundStyle(.white.opacity(0.9))
-                    }
-                }
-                .frame(width: 34, height: 34)
-
-                Text(choice.displayName)
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-            }
-            .frame(maxWidth: .infinity)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .help(choice.displayName)
-        .accessibilityLabel(choice.displayName)
-        .accessibilityAddTraits(isSelected ? .isSelected : [])
-    }
-}
-
-// MARK: - Bubble color picker
-
-private struct BubbleColorPicker: View {
-
-    @Binding var selection: BubbleColor
-
-    private let columns = [
-        GridItem(.adaptive(minimum: 44, maximum: 56), spacing: 12)
-    ]
-
-    var body: some View {
-        LazyVGrid(columns: columns, alignment: .leading, spacing: 12) {
-            ForEach(BubbleColor.allCases) { choice in
-                BubbleColorSwatch(
-                    choice: choice,
-                    isSelected: selection == choice
-                ) {
-                    withAnimation(.easeOut(duration: 0.16)) {
-                        selection = choice
-                    }
-                }
-            }
-        }
-    }
-}
-
-private struct BubbleColorSwatch: View {
-
-    let choice: BubbleColor
-    let isSelected: Bool
-    let action: () -> Void
-
-    var body: some View {
-        Button(action: action) {
-            VStack(spacing: 4) {
-                ZStack {
-                    Circle()
-                        .fill(choice.swatchColor.gradient)
-                        .frame(width: 26, height: 26)
-
-                    if isSelected {
-                        Circle()
-                            .strokeBorder(Color.primary, lineWidth: 2)
-                            .frame(width: 32, height: 32)
-                    }
-
-                    // The `accent` choice is a sentinel — overlay an `a`
-                    // glyph to distinguish it from the literal accent-hued
-                    // swatches, since both render the same color.
-                    if choice == .accent {
-                        Image(systemName: "a.circle")
-                            .font(.system(size: 14, weight: .bold))
-                            .foregroundStyle(.white.opacity(0.9))
-                    }
-                }
-                .frame(width: 34, height: 34)
-
-                Text(choice.displayName)
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-            }
-            .frame(maxWidth: .infinity)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .help(choice.displayName)
-        .accessibilityLabel(choice.displayName)
-        .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 }
 

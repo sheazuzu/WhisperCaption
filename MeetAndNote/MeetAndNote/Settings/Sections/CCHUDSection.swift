@@ -15,7 +15,7 @@ struct CCHUDSection: View {
             // Per-display geometry + preview button.
             SettingsCard(
                 title: "Size",
-                footer: "Per-display width / height / bottom offset for the caption strip."
+                footer: "Per-display width / height / bottom offset for the caption strip. Height is the minimum — the strip grows taller automatically when a long caption needs more room."
             ) {
                 if displays.isEmpty {
                     Text("No displays detected.")
@@ -94,7 +94,6 @@ private struct CCHudSizeRow: View {
                 range: SettingsStore.ccHUDHeightRange,
                 trailing: "\(Int(store.ccHUDHeight(forDisplayUUID: display.uuid)))pt"
             )
-
             sliderRow(
                 title: "Bottom",
                 value: Binding(

@@ -144,11 +144,15 @@ final class CaptionStream {
     /// mechanics). Thresholds preserved from the inline implementation:
     /// RMS ≥ 0.01 (~ -40 dBFS, a quiet voice over VoIP; background hum
     /// is typically < 0.001) counts as "actively playing", and the mic
-    /// stays muted for 250 ms after the last loud system sample — covers
-    /// the trailing tail of a word without clipping the user's reply.
+    /// stays muted for 450 ms after the last loud system sample — covers
+    /// the trailing tail of a word plus the acoustic/Bluetooth delay of
+    /// the speaker reaching the mic without clipping the user's reply.
+    /// The old 250 ms let the mic re-open between the remote speaker's
+    /// words, and those short bleed fragments were transcribed as
+    /// "yeah" on the local side.
     private let speakerphoneGate = SpeakerphoneGate(
         rmsThreshold: 0.01,
-        holdOffSeconds: 0.25
+        holdOffSeconds: 0.45
     )
 
     /// VU-meter peak accumulator shared with the off-main sample pumps.
@@ -787,9 +791,15 @@ final class CaptionStream {
             let meter = levelMeter
             let gate = speakerphoneGate
             let settingsRefreshInterval = Self.speakerphoneGuardRefreshInterval
+            // Local VAD for cloud engines only: WhisperEngine runs its own
+            // gate, double-gating would clip word onsets.
+            let useVoiceGate = activeEngine != .whisper
+            let gateLog = log
             micPump = Task.detached(priority: .userInitiated) { [weak self] in
                 var suppressEnabled = await self?.speakerphoneGuardEnabled() ?? true
                 var nextSettingsRefresh = CACurrentMediaTime() + settingsRefreshInterval
+                var voiceGate = MicVoiceGate()
+                var gateOpenLogged = false
                 for await event in mic.events {
                     switch event {
                     case .samples(let s, let rms):
@@ -833,7 +843,24 @@ final class CaptionStream {
                             continue
                         }
 
-                        await micEngine.ingest(s)
+                        // Cloud engines get every mic sample verbatim — room
+                        // tone, fan, keyboard and speaker-bleed fragments
+                        // read as "yeah" / "mm" to a streaming model, so the
+                        // user's bubble fills with words they never said.
+                        // Non-speech is replaced with digital silence (same
+                        // timeline, nothing for the model to transcribe);
+                        // the first ~0.35 s before the gate opens is held
+                        // back and flushed on open so word onsets survive.
+                        if useVoiceGate {
+                            let out = voiceGate.process(s)
+                            if voiceGate.isOpen != gateOpenLogged {
+                                gateOpenLogged = voiceGate.isOpen
+                                gateLog.debug("mic voice gate \(gateOpenLogged ? "open" : "closed", privacy: .public) floor=\(voiceGate.noiseFloor)")
+                            }
+                            await micEngine.ingest(out)
+                        } else {
+                            await micEngine.ingest(s)
+                        }
                     case .error(let e):
                         await self?.flagError("Microphone error: \(e)")
                         return

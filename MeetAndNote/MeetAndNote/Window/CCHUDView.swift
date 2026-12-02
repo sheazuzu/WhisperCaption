@@ -12,6 +12,11 @@ import SwiftUI
 ///
 /// The view is owned by `CCHUDController`, which decides what to show
 /// and when.
+///
+/// Height is content-driven: the view reports the height the caption
+/// body needs at the LARGEST font size via `onIdealContentHeight`, and
+/// the controller grows the panel (bottom edge anchored) so long
+/// captions wrap instead of being clipped.
 struct CCHUDView: View {
 
     /// Captions to render. The controller passes 0–2 entries:
@@ -25,26 +30,68 @@ struct CCHUDView: View {
     let backgroundOpacity: Double
     let appearance: AppearanceMode
 
+    /// Reports the height the caption body needs at the TOP of the size
+    /// ladder given the panel's current width. The controller grows the
+    /// panel to match, so long lines never clip. Nil in previews.
+    let onIdealContentHeight: ((CGFloat) -> Void)?
+
     init(
         captions: [Caption],
         backgroundOpacity: Double,
-        appearance: AppearanceMode = .system
+        appearance: AppearanceMode = .system,
+        onIdealContentHeight: ((CGFloat) -> Void)? = nil
     ) {
         self.captions = captions
         self.backgroundOpacity = backgroundOpacity
         self.appearance = appearance
+        self.onIdealContentHeight = onIdealContentHeight
     }
+
+    /// Horizontal breathing room between the plate edge and the text.
+    static let horizontalContentPadding: CGFloat = 22
+
+    /// Vertical breathing room — the controller adds `2 *` this when
+    /// converting an ideal content height into a panel height.
+    static let verticalContentPadding: CGFloat = 14
 
     var body: some View {
         ZStack(alignment: .center) {
             background
 
             content
-                .padding(.horizontal, 22)
-                .padding(.vertical, 14)
+                .padding(.horizontal, Self.horizontalContentPadding)
+                .padding(.vertical, Self.verticalContentPadding)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
+
+            measuringTwin
         }
         .preferredColorScheme(appearance.colorScheme)
+    }
+
+    /// Hidden measuring twin: the caption body at the TOP of the size
+    /// ladder, laid out at the panel's width (same horizontal padding
+    /// as the visible content). Its height is what the panel needs to
+    /// show every line at full size; the controller grows the panel to
+    /// match, so a narrow strip plus a long sentence wraps to more
+    /// visible lines instead of silently clipping the sentence tail.
+    ///
+    /// `.hidden()` keeps it laid out but never drawn. Its size depends
+    /// only on the panel WIDTH (and caption text), so height changes
+    /// made in response to the callback can never re-trigger it — no
+    /// layout loop.
+    @ViewBuilder
+    private var measuringTwin: some View {
+        if !captions.isEmpty {
+            captionsBody(currentSize: Self.currentSizeMax)
+                .padding(.horizontal, Self.horizontalContentPadding)
+                .frame(maxWidth: .infinity)
+                .hidden()
+                .onGeometryChange(for: CGFloat.self) { proxy in
+                    proxy.size.height
+                } action: { height in
+                    onIdealContentHeight?(height)
+                }
+        }
     }
 
     // MARK: - Background
@@ -89,18 +136,21 @@ struct CCHUDView: View {
         } else {
             // Auto-fit: `ViewThatFits` walks the size ladder top → bottom
             // and picks the FIRST variant whose laid-out body fits the
-            // strip's vertical content area. Long captions shrink the
-            // font instead of disappearing behind "…".
+            // strip's vertical content area. Because the controller
+            // sizes the panel from the twin's reported height, the
+            // ladder normally never engages — it only kicks in once the
+            // panel hits its height cap.
             //
-            // `.clipped()` is the safety net: if even the minimum size
-            // still overflows we trim at the strip boundary rather than
-            // painting over surrounding chrome.
+            // `.bottomLeading` + `.clipped()` is the last-resort safety
+            // net (caption even taller than the cap): we trim at the TOP
+            // so the current — newest — line stays fully visible instead
+            // of silently eating the tail of the sentence.
             ViewThatFits(in: .vertical) {
                 ForEach(Self.currentSizeStops, id: \.self) { size in
                     captionsBody(currentSize: size)
                 }
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
             .clipped()
         }
     }

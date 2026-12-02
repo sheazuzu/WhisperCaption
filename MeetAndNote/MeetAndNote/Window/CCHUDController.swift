@@ -178,11 +178,7 @@ final class CCHUDController {
         // saves a round-trip on the first show.
         let initialCaptions = currentCaptions()
         let host = NSHostingView(
-            rootView: CCHUDView(
-                captions: initialCaptions,
-                backgroundOpacity: store.opacity(for: .ccHUD),
-                appearance: store.appearance
-            )
+            rootView: makeRootView(captions: initialCaptions)
         )
         host.wantsLayer = true
         host.layer?.backgroundColor = .clear
@@ -235,10 +231,47 @@ final class CCHUDController {
     /// `NSHostingView` is fine with rapid `rootView` reassignment —
     /// diffing is internal.
     private func updateHost(captions: [Caption]) {
-        host?.rootView = CCHUDView(
+        host?.rootView = makeRootView(captions: captions)
+    }
+
+    /// Builds the panel's SwiftUI root with the current theme values and
+    /// the height-adaptation callback wired back to the controller.
+    private func makeRootView(captions: [Caption]) -> CCHUDView {
+        CCHUDView(
             captions: captions,
             backgroundOpacity: store.opacity(for: .ccHUD),
-            appearance: store.appearance
+            appearance: store.appearance,
+            onIdealContentHeight: { [weak self] idealHeight in
+                self?.adaptPanelHeight(idealContentHeight: idealHeight)
+            }
+        )
+    }
+
+    /// Max fraction of the target display's height the CC panel may grow
+    /// to when captions need more room than the user-configured height.
+    private static let maxContentDrivenHeightFraction: CGFloat = 0.4
+
+    /// Content-driven height: grow the panel (bottom edge stays anchored,
+    /// the strip extends upward) so long captions wrap into more visible
+    /// lines instead of being clipped. The user's Height setting acts as
+    /// the floor; past the cap the view's font ladder plus its
+    /// tail-preserving clip take over.
+    ///
+    /// Called from the SwiftUI root via `onIdealContentHeight` whenever
+    /// the caption body's natural height changes (longer text, narrower
+    /// panel width). Height-only resizes don't re-trigger the callback,
+    /// so this cannot loop.
+    private func adaptPanelHeight(idealContentHeight: CGFloat) {
+        guard let w = window, isShown else { return }
+        let screen = preferredScreen()
+        let floor = store.ccHUDHeight(forDisplayUUID: screen.wc_displayUUID)
+        let needed = idealContentHeight + 2 * CCHUDView.verticalContentPadding
+        let cap = screen.frame.height * Self.maxContentDrivenHeightFraction
+        let newHeight = min(max(floor, needed), cap).rounded()
+        guard abs(newHeight - w.frame.height) > 0.5 else { return }
+        w.setFrame(
+            NSRect(x: w.frame.minX, y: w.frame.minY, width: w.frame.width, height: newHeight),
+            display: true
         )
     }
 
